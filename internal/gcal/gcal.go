@@ -219,6 +219,25 @@ func originalStartTime(rid ics.Time, tz string, loc *time.Location) *calendar.Ev
 	return &calendar.EventDateTime{DateTime: instant(rid, loc).UTC().Format(time.RFC3339), TimeZone: zone}
 }
 
+// OriginalStart is the Event.OriginalStart of the exception that an
+// override with RECURRENCE-ID rid becomes in a calendar with time zone tz.
+func OriginalStart(rid ics.Time, tz string) (string, error) {
+	if rid.Date != "" {
+		return rid.Date, nil
+	}
+	if !rid.Floating {
+		return rid.Time.UTC().Format(time.RFC3339), nil
+	}
+	if tz == "" {
+		tz = "UTC"
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return "", fmt.Errorf("load calendar time zone %q: %w", tz, err)
+	}
+	return instant(rid, loc).UTC().Format(time.RFC3339), nil
+}
+
 // exdate renders the EXDATE line of a series: dates for an all-day series,
 // UTC instants for a timed one, so the values match the series' instances.
 func exdate(start ics.Time, exdates []ics.Time, loc *time.Location) string {
