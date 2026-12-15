@@ -10,6 +10,11 @@ behind a TLS proxy and a place for its SQLite database.
    Calendar API", Enable.
 3. Configure the OAuth consent screen (Google Auth Platform):
    - User type "External", so personal Google accounts can sign in.
+   - Branding: publishing needs a privacy policy link. Use the files in
+     this repo: `https://github.com/Semior001/calsync/blob/main/docs/privacy-policy.md`
+     and `https://github.com/Semior001/calsync/blob/main/docs/terms.md`.
+     Add `github.com` to the authorized domains if the console asks for it.
+     Do not upload a logo: it triggers the verification requirement.
    - Scopes: `openid`, `email` and `https://www.googleapis.com/auth/calendar`.
      calsync asks for them at sign-in; listing them here shows them on the
      consent screen.
