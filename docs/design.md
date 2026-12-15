@@ -187,8 +187,8 @@ the row is deleted.
 
 Delete and sync take the same mutex. A delete during a running sync waits
 for it to finish, so the sync cannot import events after the purge. With a
-large feed the request can take a while. The delete button shows
-"deleting..." meanwhile. This is accepted for a few users.
+large feed the request can take a while. The delete button shows a spinner
+and stays disabled meanwhile. This is accepted for a few users.
 
 calsync does not delete the Google calendar itself, also not one it
 created. The one exception: when the add form creates a calendar and then
@@ -249,6 +249,29 @@ asks the user to sign in again.
 - Pages forbid framing (`X-Frame-Options: DENY`).
 - Form errors return 200 with the form rendered again, since htmx 2 does not
   swap 4xx responses by default.
+- The UI makes no third-party requests. htmx and the Geist font (OFL,
+  licence in `web/static/fonts/OFL.txt`) are vendored and served from
+  `/static/`.
+- Request indicators are scoped to the element that sends the request, never
+  to an ancestor. The only `htmx-request` selector is
+  `button.htmx-request .spinner`. A pending row polls its own state, so htmx
+  puts `htmx-request` on the `<tr>`; an ancestor-scoped rule would light the
+  row's buttons on every poll. The add-feed form points `hx-indicator` at
+  its submit button and disables both its buttons while it submits, so
+  Cancel cannot empty the form before the response swaps in. Each button
+  that sends a request is disabled while it runs (`hx-disabled-elt`).
+  In htmx 2.0.4 `find` matches one element and `this` works only alone, so
+  a selector that must reach several buttons lists each or uses plain CSS.
+- Sync now and Delete carry `hx-sync="closest tr:replace"`, so they share
+  the row's lock with its poll. Each aborts an in-flight poll of its row
+  and queues later polls, so no swap can pull a button out mid-request.
+  Either request disables both buttons of the row: a Sync now that aborted
+  a confirmed Delete would cancel the purge halfway.
+- The empty state is CSS-only (`.feeds:not(:has(#mappings tr))`). The
+  page always renders `#mappings`, even with no rows, since the add
+  response appends to it out of band.
+- The last sync time is relative as of render. Only pending rows re-render,
+  so an open page keeps the time it loaded with; a reload updates it.
 
 ## SSRF
 

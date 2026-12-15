@@ -22,26 +22,32 @@ changes or leaves the feed, calsync updates or deletes its copy.
    the operator allows can sign in.
 2. Click "Add feed". Paste the ICS feed URL and pick a calendar. The
    default, "New calendar...", creates a new Google calendar for the feed.
-3. Click "Add". calsync imports the feed at once and then syncs it on a
-   schedule, every 15 minutes by default.
+3. Click "Add feed" in the form. calsync imports the feed at once and then
+   syncs it on a schedule, every 15 minutes by default.
 
 ![adding a feed](docs/images/add-feed.png)
 
 Each row shows the feed host, the target calendar, the time of the last
-sync and its status:
+sync and its status. The last sync shows as relative time, for example
+"5 min ago". Hover over it to see the exact time in UTC. The relative time
+is as of page load: reload the page to update it. A line with an
+arrow between the feed and the calendar shows the sync state: solid green
+when synced, moving blue dashes while syncing, broken red with a cross on an
+error.
 
 | Status | Meaning |
 |---|---|
-| `ok` | The last sync worked. |
-| `syncing...` | A sync is queued or running. The row updates when it ends. |
-| `busy, try again` | The sync queue is full. Click "Sync now" again later. |
-| `N events skipped: UID already in calendar` | The calendar already holds events with the same ID that this feed did not create. calsync leaves them alone and skips the feed's copies. |
-| `N events skipped: rejected by Google` | Google refused these events, for example because of a bad time range. The other events still sync. |
-| `Google access revoked or expired, sign in again` | Sign in again to restore the sync. |
+| `Synced` (green) | The last sync worked. |
+| `Syncing...` (blue, with a spinner) | A sync is queued or running. The row updates when it ends. |
+| `busy, try again` (grey) | The sync queue is full. Click "Sync now" again later. |
+| `N events skipped: UID already in calendar` (red) | The calendar already holds events with the same ID that this feed did not create. calsync leaves them alone and skips the feed's copies. |
+| `N events skipped: rejected by Google` (red) | Google refused these events, for example because of a bad time range. The other events still sync. |
+| `Google access revoked or expired, sign in again` (red) | Sign in again to restore the sync. |
 | any other red text | The last sync failed, for example because the feed returned an error. calsync tries again on the next sync. |
 
-"Sync now" syncs a feed at once. "Delete" removes the feed and deletes every
-event calsync imported for it.
+"Sync now" syncs a feed at once. The trash button ("Delete feed") removes
+the feed and deletes every event calsync imported for it. A button shows a
+spinner and is disabled while its request runs.
 
 ## What calsync changes in your calendars
 

@@ -23,8 +23,8 @@ sync when behaviour, options or deployment change.
 - `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger`,
   `SyncMapping`, `Delete`. Sync semantics live here, not in `rest`.
   `Syncer.Calendar` is the one place that builds a user's Calendar client.
-- `internal/rest` - web UI (Go templates and vendored htmx in `web/`),
-  Google sign-in, session and CSRF, mapping handlers.
+- `internal/rest` - web UI (Go templates, vendored htmx and Geist font in
+  `web/`), Google sign-in, session and CSRF, mapping handlers.
 - `internal/redact` - `redact.Secret` for every secret and every ICS URL.
 - `internal/allowlist` - `allowlist.Emails`, the `ALLOWED_EMAILS` match shared
   by sign-in and sync.
@@ -46,6 +46,17 @@ sync when behaviour, options or deployment change.
   A change to `Event` or `Time` re-imports every mapping once
   (`docs/design.md`, "Feed state").
 - Form errors in `rest` return 200, since htmx 2 does not swap 4xx.
+- Scope `htmx-request` styles to the requesting element, never an ancestor
+  (`button.htmx-request .spinner`): pending rows poll, so the `<tr>` gets
+  `htmx-request` too. `TestServer_StaticIndicatorScope` guards it.
+- Colours live only in `style.css` `:root` tokens; templates colour svgs
+  through classes (`TestTemplates_NoHexColors`). Text colours are at least
+  4.5:1 on ground, surface and `--error-tint`; `--on-accent` goes only on
+  the accent. `TestServer_StaticTextContrast` guards it; add a new text
+  background to its list.
+- The empty state is CSS-only (`.feeds:not(:has(#mappings tr))`). Always
+  render `#mappings`, even with no rows: the add response appends to it out
+  of band. Keep `#new-mapping` outside `.list` and `.empty`.
 
 ## Tests
 
