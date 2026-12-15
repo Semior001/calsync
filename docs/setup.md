@@ -52,7 +52,7 @@ Every option is a flag of `calsync serve` and an environment variable.
 | `ALLOWED_EMAILS` | `--allowed-emails` | required | Google accounts allowed to sign in, case-insensitive. Env: comma-separated; spaces around an entry are trimmed and empty entries dropped. Flag: one email per `--allowed-emails`, repeat it. At least one account is required |
 | `LISTEN` | `--listen` | `:8080` | address of the HTTP server |
 | `DB_PATH` | `--db-path` | `/data/calsync.db` | path of the SQLite database |
-| `SYNC_INTERVAL` | `--sync-interval` | `15m` | interval between syncs of all mappings, must be positive |
+| `SYNC_INTERVAL` | `--sync-interval` | `15m` | interval between syncs of all mappings, must be positive; a short interval is cheap for unchanged feeds, see "Feed state" in `docs/design.md` |
 | `LOG_LEVEL` | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 
 `ALLOWED_EMAILS` is checked on every request and before every sync. When an

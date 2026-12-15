@@ -2,9 +2,13 @@ package ics
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -68,6 +72,24 @@ func (t Time) add(days int, d time.Duration) (Time, error) {
 	}
 	t.Date = date.AddDate(0, 0, days).Format(time.DateOnly)
 	return t, nil
+}
+
+// Hash returns the hex sha256 of events, independent of their order.
+// Feeds restamp DTSTAMP on every fetch, so only the fields calsync imports
+// are hashed. It fails for a time with a year outside 0-9999.
+func Hash(events []Event) (string, error) {
+	lines := make([]string, 0, len(events))
+	for _, ev := range events {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return "", fmt.Errorf("encode event %s: %w", ev.UID, err)
+		}
+		lines = append(lines, string(b))
+	}
+	slices.Sort(lines)
+	// JSON escapes newlines, so the joined list is unambiguous
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // Parse reads a VCALENDAR and returns its events, overrides included.

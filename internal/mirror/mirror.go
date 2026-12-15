@@ -4,9 +4,7 @@ package mirror
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -258,16 +256,18 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 		return unchanged, nil
 	}
 
-	sum := sha256.Sum256(feed.Body)
-	hash := hex.EncodeToString(sum[:])
-	if hash == m.ContentHash {
-		unchanged.ETag, unchanged.LastModified = feed.ETag, feed.LastModified
-		return unchanged, nil
-	}
-
 	events, err := ics.Parse(bytes.NewReader(feed.Body))
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("parse feed: %w", err)
+	}
+
+	hash, err := ics.Hash(events)
+	if err != nil {
+		return store.SyncState{}, fmt.Errorf("hash events: %w", err)
+	}
+	if hash == m.ContentHash {
+		unchanged.ETag, unchanged.LastModified = feed.ETag, feed.LastModified
+		return unchanged, nil
 	}
 
 	tagged, err := gc.Tagged(ctx, m.CalendarID, m.ID)

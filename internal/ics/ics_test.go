@@ -533,6 +533,116 @@ func TestLoadZone_WindowsTable(t *testing.T) {
 	}
 }
 
+func TestHash(t *testing.T) {
+	at := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	base := func() Event {
+		return Event{
+			UID: "e@test", Summary: "s", Description: "d", Location: "l",
+			Start:        Time{Time: at, TZID: "UTC"},
+			End:          Time{Time: at.Add(time.Hour), TZID: "UTC"},
+			RRules:       []string{"RRULE:FREQ=DAILY"},
+			ExDates:      []Time{{Time: at.AddDate(0, 0, 1), TZID: "UTC"}},
+			RecurrenceID: &Time{Time: at, TZID: "UTC"},
+			Status:       StatusConfirmed,
+			Sequence:     1,
+		}
+	}
+	hash := func(t *testing.T, events ...Event) string {
+		t.Helper()
+		h, err := Hash(events)
+		require.NoError(t, err)
+		return h
+	}
+
+	t.Run("order does not matter", func(t *testing.T) {
+		a, b := base(), base()
+		b.UID = "other@test"
+		assert.Equal(t, hash(t, a, b), hash(t, b, a))
+	})
+
+	t.Run("nil and empty hash equal", func(t *testing.T) {
+		assert.Equal(t, hash(t), hash(t, []Event{}...))
+	})
+
+	t.Run("dtstamp does not matter", func(t *testing.T) {
+		body, err := os.ReadFile(filepath.Join("testdata", "simple.ics"))
+		require.NoError(t, err)
+		restamped := strings.ReplaceAll(string(body), "DTSTAMP:20261201T000000Z", "DTSTAMP:20261215T123456Z")
+		require.NotEqual(t, string(body), restamped)
+
+		first, err := Parse(strings.NewReader(string(body)))
+		require.NoError(t, err)
+		second, err := Parse(strings.NewReader(restamped))
+		require.NoError(t, err)
+		assert.Equal(t, hash(t, first...), hash(t, second...))
+	})
+
+	t.Run("attendees, alarms and event x-props do not matter", func(t *testing.T) {
+		feed := func(extra ...string) string {
+			head := "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a@test\r\n" +
+				"DTSTART:20261216T090000Z\r\nDTEND:20261216T100000Z\r\nSUMMARY:s\r\n"
+			return head + strings.Join(extra, "\r\n") + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		}
+		plain, err := Parse(strings.NewReader(feed()))
+		require.NoError(t, err)
+		extra, err := Parse(strings.NewReader(feed(
+			"ATTENDEE;CN=Bob:mailto:bob@test",
+			"X-MICROSOFT-CDO-BUSYSTATUS:BUSY",
+			"BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-PT15M", "END:VALARM",
+		)))
+		require.NoError(t, err)
+		assert.Equal(t, hash(t, plain...), hash(t, extra...))
+	})
+
+	t.Run("imported field changes the hash", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			change func(*Event)
+		}{
+			{name: "uid", change: func(e *Event) { e.UID = "x" }},
+			{name: "summary", change: func(e *Event) { e.Summary = "x" }},
+			{name: "description", change: func(e *Event) { e.Description = "x" }},
+			{name: "location", change: func(e *Event) { e.Location = "x" }},
+			{name: "start", change: func(e *Event) { e.Start.Time = e.Start.Time.Add(time.Minute) }},
+			{name: "end", change: func(e *Event) { e.End.Time = e.End.Time.Add(time.Minute) }},
+			{name: "date", change: func(e *Event) { e.Start.Date = "2026-12-17" }},
+			{name: "rrules", change: func(e *Event) { e.RRules = []string{"RRULE:FREQ=WEEKLY"} }},
+			{name: "exdates", change: func(e *Event) { e.ExDates = nil }},
+			{name: "recurrence id", change: func(e *Event) { e.RecurrenceID = nil }},
+			{name: "status", change: func(e *Event) { e.Status = StatusTentative }},
+			{name: "transparent", change: func(e *Event) { e.Transparent = true }},
+			{name: "sequence", change: func(e *Event) { e.Sequence = 2 }},
+			{name: "tzid with the same instant", change: func(e *Event) { e.Start.TZID = "Etc/UTC" }},
+			{name: "floating", change: func(e *Event) { e.Start.Floating = true }},
+		}
+		want := hash(t, base())
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				ev := base()
+				tt.change(&ev)
+				assert.NotEqual(t, want, hash(t, ev))
+			})
+		}
+	})
+
+	t.Run("year out of range", func(t *testing.T) {
+		body := strings.Join([]string{
+			"BEGIN:VCALENDAR",
+			"BEGIN:VEVENT",
+			"UID:far@test",
+			"DTSTART:99991231T230000Z",
+			"DURATION:P2D",
+			"END:VEVENT",
+			"END:VCALENDAR",
+		}, "\r\n")
+		events, err := Parse(strings.NewReader(body))
+		require.NoError(t, err)
+
+		_, err = Hash(events)
+		require.ErrorContains(t, err, "encode event far@test: ")
+	})
+}
+
 var errRead = errors.New("read failed")
 
 type errReader struct{}

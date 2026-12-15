@@ -3,8 +3,6 @@ package mirror
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -362,16 +360,61 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("same hash skips without parsing", func(t *testing.T) {
-		e := newEnv(t)
-		const body = "not a calendar"
-		sum := sha256.Sum256([]byte(body))
-		require.NoError(t, e.store.RecordSync(t.Context(), e.m.ID, store.SyncState{ContentHash: hex.EncodeToString(sum[:]), LastSync: time.Now()}))
-		e.feed.set(body, "")
+	t.Run("feed with the same events skips", func(t *testing.T) {
+		body := vcal(single("a@test"), series, seriesOverride)
+		tests := []struct {
+			name, second string
+		}{
+			{name: "restamped", second: strings.ReplaceAll(body, "DTSTAMP:20261201T000000Z", "DTSTAMP:20261215T120000Z")},
+			{name: "reordered", second: vcal(seriesOverride, single("a@test"), series)},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				require.NotEqual(t, body, tt.second)
+				e := newEnv(t)
+				e.feed.set(body, "")
+				first := e.sync(t)
+				require.Empty(t, first.LastError)
+				calls := e.eventCalls()
 
+				e.feed.set(tt.second, "")
+				m := e.sync(t)
+				assert.Zero(t, e.feed.notModifiedCount(), "no validators, so a full answer")
+				assert.Equal(t, calls, e.eventCalls(), "same events, no import or list")
+				assert.Empty(t, m.LastError)
+				assert.Equal(t, first.ContentHash, m.ContentHash)
+			})
+		}
+	})
+
+	t.Run("unparseable feed fails and deletes nothing", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		first := e.sync(t)
+		require.Empty(t, first.LastError)
+
+		e.feed.set("not a calendar", `"v2"`)
 		m := e.sync(t)
-		assert.Empty(t, m.LastError, "unparseable body with a known hash is not parsed")
-		assert.Zero(t, e.eventCalls())
+		assert.Contains(t, m.LastError, "parse feed: ")
+		assert.Equal(t, `"v1"`, m.ETag)
+		assert.Equal(t, first.ContentHash, m.ContentHash)
+		assert.Len(t, e.byUID("a@test"), 1)
+	})
+
+	t.Run("unhashable feed fails and deletes nothing", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		first := e.sync(t)
+		require.Empty(t, first.LastError)
+		calls := e.eventCalls()
+
+		e.feed.set(vcal(vevent("UID:far@test", "DTSTART:99991231T230000Z", "DURATION:P2D")), `"v2"`)
+		m := e.sync(t)
+		assert.Contains(t, m.LastError, "hash events: encode event far@test: ")
+		assert.Equal(t, `"v1"`, m.ETag)
+		assert.Equal(t, first.ContentHash, m.ContentHash)
+		assert.Len(t, e.byUID("a@test"), 1)
+		assert.Equal(t, calls, e.eventCalls(), "no list, import or delete")
 	})
 
 	t.Run("unchanged feed keeps the skip note", func(t *testing.T) {

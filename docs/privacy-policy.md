@@ -12,7 +12,7 @@ calsync keeps one SQLite database on the operator's server. It holds:
 - the OAuth refresh token Google issues when you sign in;
 - for each feed you add: the ICS feed URL, the ID and name of the Google
   calendar it fills, and the sync state (last sync time, last error, cache
-  validators and a hash of the last feed body).
+  validators and a hash of the last feed's events).
 
 calsync does not store the events themselves. It reads them from the feed
 and writes them to your Google calendar on each sync.

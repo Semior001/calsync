@@ -68,10 +68,10 @@ For each mapping:
    calendar time zone.
 3. Fetch the feed with the stored `ETag` and `Last-Modified`. A `304` ends
    the sync as a success.
-4. Compare the sha256 of the body with the stored hash. Equal ends the sync
-   as a success, before parsing.
-5. Parse. List the tagged events. Zero parsed events while tagged events
-   exist is an error (see "Empty feed").
+4. Parse the feed, then compare the hash of the parsed events with the
+   stored hash. Equal ends the sync as a success.
+5. List the tagged events. Zero parsed events while tagged events exist is
+   an error (see "Empty feed").
 6. Drop cancelled masters. Turn each cancelled override into an EXDATE of
    its master.
 7. Clear the stored `ETag`, `Last-Modified` and hash. Build the live set of
@@ -114,13 +114,35 @@ day. A timed event that ends before its start ends at its start.
 ## Feed state: ETag, Last-Modified, hash
 
 The `ETag` and `Last-Modified` headers make a conditional GET possible. Many
-feed servers support neither, so calsync also stores a sha256 of the body.
-An identical body skips the sync. Large feeds otherwise cost hundreds of
+feed servers support neither, so calsync also stores a hash of the feed.
+An equal hash skips the sync. Large feeds otherwise cost hundreds of
 Calendar API calls per tick.
 
-The price: an event deleted by hand in Google comes back only when the feed
-changes. "Sync now" does not help, since the feed is still unchanged. To force
-it back, delete the mapping and add it again.
+The hash is a sha256 over the parsed events, not over the raw body. Outlook
+feeds send no `ETag` or `Last-Modified`. They also set `DTSTAMP` to the fetch
+time on every event, so the raw body never repeats. The parsed events hold
+only the fields calsync imports. `DTSTAMP`, event order, attendees, alarms
+and event-level `X-` properties do not change the hash. `X-WR-TIMEZONE` and
+`VTIMEZONE` do, since they change the parsed times. An unchanged feed then
+costs a fetch, a parse and one `calendars.get`.
+
+Two masters with the same UID import in feed order, so the last one wins.
+A feed that only swaps them keeps the earlier winner.
+
+A stored hash from an older version, or from before an `Event` field change,
+never matches. Each mapping then imports its feed once more.
+
+An event with a year outside 0-9999 cannot be hashed. The whole feed then
+fails at the hash step on every tick, and nothing is deleted.
+
+The price: an event deleted by hand in Google comes back only when an
+imported field of the feed changes. A new `DTSTAMP` alone does not bring it
+back. "Sync now" does not help, since the feed is still unchanged. To force
+it back, delete the mapping and add it again. The same holds for events
+skipped by the UID check or rejected by Google: calsync tries them again
+only when an imported field changes. A change of the Google calendar's time
+zone is not in the hash either. Floating times keep the old zone until an
+imported field changes.
 
 ## Cancelled events
 

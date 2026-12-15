@@ -16,6 +16,7 @@ sync when behaviour, options or deployment change.
   new numbered file; never edit an applied one.
 - `internal/ics` - feed fetch (conditional GET, size cap, URL-free errors)
   and parse into `ics.Event`, with TZID normalisation in `tz.go`.
+  `ics.Hash` is the feed hash over parsed events.
 - `internal/gcal` - Calendar API client: calendars, import, tagged listing,
   delete, rate-limit retry. Owns the tag key and the EXDATE /
   `originalStartTime` rendering.
@@ -39,6 +40,11 @@ sync when behaviour, options or deployment change.
   "Collision guards").
 - A parse failure must fail the whole feed: skipping an event deletes its
   copy.
+- Do not add a field calsync does not import (`DTSTAMP`, attendees) to
+  `ics.Event`. `ics.Hash` encodes every field, so such a field re-imports
+  on every tick.
+  A change to `Event` or `Time` re-imports every mapping once
+  (`docs/design.md`, "Feed state").
 - Form errors in `rest` return 200, since htmx 2 does not swap 4xx.
 
 ## Tests
