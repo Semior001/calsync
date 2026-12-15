@@ -1,0 +1,77 @@
+// Package main is the calsync entrypoint.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/jessevdk/go-flags"
+
+	"github.com/Semior001/calsync/cmd"
+	"github.com/Semior001/calsync/cmd/serve"
+)
+
+// version and buildDate are set at build time with -ldflags -X.
+var (
+	version   = "unknown"
+	buildDate = "unknown"
+)
+
+type options struct {
+	cmd.Options `group:"shared options"`
+
+	Serve serve.Command `command:"serve" description:"run the web UI and sync ICS feeds into Google calendars"`
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:], &options{}, os.Stderr)
+	stop()
+	if err == nil {
+		return
+	}
+
+	fmt.Fprintf(os.Stderr, "calsync: %v\n", err)
+	code := cmd.ErrCode(1)
+	errors.As(err, &code)
+	os.Exit(int(code))
+}
+
+// run parses args into opts and executes the selected command. On a usage
+// error it writes the help to usage.
+func run(ctx context.Context, args []string, opts *options, usage io.Writer) error {
+	p := flags.NewParser(opts, flags.HelpFlag|flags.PassDoubleDash)
+	p.CommandHandler = func(command flags.Commander, args []string) error {
+		var lvl slog.Level
+		if err := lvl.UnmarshalText([]byte(opts.LogLevel)); err != nil {
+			return fmt.Errorf("parse log level: %w", err)
+		}
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
+
+		if c, ok := command.(interface{ SetCommonOpts(cmd.CommonOpts) }); ok {
+			c.SetCommonOpts(cmd.CommonOpts{Context: ctx, Shared: opts.Options, Version: version, BuildDate: buildDate})
+		}
+		return command.Execute(args)
+	}
+
+	_, err := p.ParseArgs(args)
+	var ferr *flags.Error
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &ferr) && errors.Is(ferr.Type, flags.ErrHelp):
+		fmt.Println(ferr.Message)
+		return nil
+	case errors.As(err, &ferr):
+		p.WriteHelp(usage)
+		return fmt.Errorf("parse options: %w: %w", err, cmd.ExitUsage)
+	default:
+		return err
+	}
+}

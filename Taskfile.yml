@@ -1,0 +1,43 @@
+# https://taskfile.dev
+version: '3'
+
+vars:
+  # the bare tag on a tagged commit, else tag-commits-gSHA
+  VERSION:    { sh: 'git describe --tags --exact-match 2>/dev/null || git describe --tags --long 2>/dev/null || echo no-version-yet' }
+  # CLI builds outside CI (GitHub sets CI=true) are marked as local
+  LOCAL:      { sh: '[ "$CI" = true ] || echo -local' }
+  BUILD_DATE: { sh: date -u +'%Y-%m-%dT%H:%M:%SZ' }
+  REVISION:   { sh: 'git rev-parse HEAD 2>/dev/null || true' }
+
+tasks:
+  run:
+    desc: "run app with .env, pass additional args through double-dash --"
+    dotenv: [.env]
+    cmd: |
+      go run -ldflags "-X 'main.version=local' -X 'main.buildDate={{.BUILD_DATE}}'" . {{.CLI_ARGS}}
+
+  build:
+    desc: "build ./bin/calsync with the version from git describe"
+    cmds:
+      - {silent: true, cmd: 'mkdir -p ./bin'}
+      - |
+        go build -o ./bin/calsync \
+        -ldflags "-X 'main.version={{.VERSION}}{{.LOCAL}}' -X 'main.buildDate={{.BUILD_DATE}}' -s -w" \
+        .
+
+  test:
+    desc: "run the Go unit tests with the race detector"
+    cmd: go test -race ./...
+
+  lint:
+    desc: "run golangci-lint"
+    cmd: golangci-lint run
+
+  docker:build:
+    desc: "build the image locally as :local with docker buildx bake"
+    env:
+      VERSION: "{{.VERSION}}{{.LOCAL}}"
+      BUILD_DATE: "{{.BUILD_DATE}}"
+      REVISION: "{{.REVISION}}"
+      TAGS: local
+    cmd: docker buildx bake -f docker-bake.hcl --load

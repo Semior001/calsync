@@ -1,0 +1,143 @@
+package main
+
+import (
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jessevdk/go-flags"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Semior001/calsync/cmd"
+	"github.com/Semior001/calsync/internal/redact"
+)
+
+// clearEnv unsets every env var the options read, so the developer's
+// environment does not leak into the parse.
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"LOG_LEVEL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "URL", "SESSION_SECRET",
+		"ALLOWED_EMAILS", "LISTEN", "DB_PATH", "SYNC_INTERVAL",
+	} {
+		t.Setenv(k, "")
+		require.NoError(t, os.Unsetenv(k))
+	}
+}
+
+func TestRun_ServeFromEnv(t *testing.T) {
+	clearEnv(t)
+	for k, v := range map[string]string{
+		"LOG_LEVEL":            "debug",
+		"GOOGLE_CLIENT_ID":     "cid",
+		"GOOGLE_CLIENT_SECRET": "csecret",
+		"URL":                  "https://calsync.example.com",
+		"SESSION_SECRET":       "ssecret",
+		"ALLOWED_EMAILS":       "a@example.com,b@example.com",
+		"LISTEN":               ":9090",
+		"DB_PATH":              "/tmp/x.db",
+		"SYNC_INTERVAL":        "5m",
+	} {
+		t.Setenv(k, v)
+	}
+
+	// t.Setenv above already keeps this test out of parallel runs
+	prevVersion, prevBuildDate := version, buildDate
+	t.Cleanup(func() { version, buildDate = prevVersion, prevBuildDate })
+	version, buildDate = "v9.9.9", "2026-01-01T00:00:00Z"
+
+	var opts options
+	require.NoError(t, run(t.Context(), []string{"serve"}, &opts, io.Discard))
+
+	s := opts.Serve
+	assert.Equal(t, "debug", s.Shared.LogLevel)
+	assert.Equal(t, "cid", s.Google.ClientID)
+	assert.Equal(t, redact.Secret("csecret"), s.Google.ClientSecret)
+	assert.Equal(t, "https://calsync.example.com", s.URL)
+	assert.Equal(t, redact.Secret("ssecret"), s.SessionSecret)
+	assert.Equal(t, []string{"a@example.com", "b@example.com"}, s.AllowedEmails)
+	assert.Equal(t, ":9090", s.Listen)
+	assert.Equal(t, "/tmp/x.db", s.DBPath)
+	assert.Equal(t, 5*time.Minute, s.SyncInterval)
+	assert.NotNil(t, s.Context)
+	assert.Equal(t, "v9.9.9", s.Version)
+	assert.Equal(t, "2026-01-01T00:00:00Z", s.BuildDate)
+}
+
+func TestRun_ServeDefaults(t *testing.T) {
+	clearEnv(t)
+	var opts options
+	require.NoError(t, run(t.Context(), []string{
+		"serve", "--google.client-id", "cid", "--google.client-secret", "cs",
+		"--url", "http://localhost:8080", "--session-secret", "ss", "--allowed-emails", "a@example.com",
+	}, &opts, io.Discard))
+
+	s := opts.Serve
+	assert.Equal(t, "info", s.Shared.LogLevel)
+	assert.Equal(t, ":8080", s.Listen)
+	assert.Equal(t, "/data/calsync.db", s.DBPath)
+	assert.Equal(t, 15*time.Minute, s.SyncInterval)
+	assert.Equal(t, []string{"a@example.com"}, s.AllowedEmails)
+}
+
+func TestRun_Errors(t *testing.T) {
+	full := map[string]string{
+		"--google.client-id":     "cid",
+		"--google.client-secret": "cs",
+		"--url":                  "http://localhost",
+		"--session-secret":       "ss",
+		"--allowed-emails":       "a@example.com",
+	}
+	without := func(skip string) []string {
+		args := []string{"serve"}
+		for k, v := range full {
+			if k != skip {
+				args = append(args, k, v)
+			}
+		}
+		return args
+	}
+
+	tests := []struct {
+		name     string
+		args     []string
+		flagsErr flags.ErrorType
+	}{
+		{name: "unknown command", args: []string{"bogus"}, flagsErr: flags.ErrUnknownCommand},
+		{name: "no command", args: nil, flagsErr: flags.ErrCommandRequired},
+		{name: "bad log level", args: append([]string{"--log-level", "loud"}, without("")...), flagsErr: flags.ErrInvalidChoice},
+		{name: "bad sync interval", args: append(without(""), "--sync-interval", "soon"), flagsErr: flags.ErrMarshal},
+		{name: "serve without client id", args: without("--google.client-id"), flagsErr: flags.ErrRequired},
+		{name: "serve without client secret", args: without("--google.client-secret"), flagsErr: flags.ErrRequired},
+		{name: "serve without url", args: without("--url"), flagsErr: flags.ErrRequired},
+		{name: "serve without session secret", args: without("--session-secret"), flagsErr: flags.ErrRequired},
+		{name: "serve without allowed emails", args: without("--allowed-emails"), flagsErr: flags.ErrRequired},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearEnv(t)
+			var usage strings.Builder
+			err := run(t.Context(), tt.args, &options{}, &usage)
+			require.Error(t, err)
+
+			var code cmd.ErrCode
+			require.ErrorAs(t, err, &code)
+			assert.Equal(t, cmd.ExitUsage, code)
+
+			var ferr *flags.Error
+			require.ErrorAs(t, err, &ferr)
+			assert.Equal(t, tt.flagsErr, ferr.Type)
+			assert.NotEmpty(t, usage.String())
+		})
+	}
+}
+
+func TestRun_Help(t *testing.T) {
+	clearEnv(t)
+	require.NoError(t, run(t.Context(), []string{"--help"}, &options{}, io.Discard))
+	require.NoError(t, run(t.Context(), []string{"serve", "--help"}, &options{}, io.Discard))
+}

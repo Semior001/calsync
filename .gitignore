@@ -1,0 +1,7 @@
+.env
+bin/
+# local runtime files of `task run`
+*.db
+*.db-shm
+*.db-wal
+.task/
