@@ -14,6 +14,7 @@ import (
 	"github.com/jessevdk/go-flags"
 
 	"github.com/Semior001/calsync/cmd"
+	"github.com/Semior001/calsync/cmd/login"
 	"github.com/Semior001/calsync/cmd/serve"
 )
 
@@ -27,6 +28,7 @@ type options struct {
 	cmd.Options `group:"shared options"`
 
 	Serve serve.Command `command:"serve" description:"run the web UI and sync ICS feeds into Google calendars"`
+	Login login.Command `command:"login" description:"sign in to Google in a browser and save the refresh token for sync"`
 }
 
 func main() {
@@ -55,7 +57,7 @@ func run(ctx context.Context, args []string, opts *options, stdout, stderr io.Wr
 		slog.SetDefault(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: lvl})))
 
 		if c, ok := command.(interface{ SetCommonOpts(cmd.CommonOpts) }); ok {
-			c.SetCommonOpts(cmd.CommonOpts{Context: ctx, Shared: opts.Options, Version: version, BuildDate: buildDate})
+			c.SetCommonOpts(cmd.CommonOpts{Context: ctx, Stdout: stdout, Shared: opts.Options, Version: version, BuildDate: buildDate})
 		}
 		return command.Execute(args)
 	}

@@ -3,6 +3,7 @@ package cmd
 
 import (
 	"context"
+	"io"
 	"strconv"
 	"time"
 )
@@ -27,10 +28,16 @@ type Options struct {
 	LogLevel string `long:"log-level" env:"LOG_LEVEL" default:"info" choice:"debug" choice:"info" choice:"warn" choice:"error" description:"log level"` //nolint:staticcheck // go-flags takes repeated choice tags
 }
 
+// ConfigOpts is the YAML config option of the commands that read one.
+type ConfigOpts struct {
+	Config string `long:"config" env:"CONFIG" required:"true" description:"path to the YAML config"`
+}
+
 // CommonOpts is embedded by every command and set by main before Execute.
 type CommonOpts struct {
 	Context   context.Context
-	Shared    Options `no-flag:"true"`
+	Stdout    io.Writer // command output for the user, such as the consent URL of login
+	Shared    Options   `no-flag:"true"`
 	Version   string
 	BuildDate string
 }
