@@ -1,0 +1,59 @@
+# calsync
+
+Copies ICS feeds into native Google calendars. Sync rules and the reasons
+behind them: `docs/design.md`. Operator guide: `docs/setup.md`. Keep both in
+sync when behaviour, options or deployment change.
+
+## Layout
+
+- `main.go` - entrypoint; `run(ctx, args, opts, stdout, stderr)` is testable, exit
+  codes travel as `cmd.ErrCode` (`cmd.ExitUsage = 2`).
+- `cmd/cmd.go` - shared options (`LOG_LEVEL`) and `CommonOpts`.
+- `cmd/serve` - `calsync serve`: validates options, wires store, syncer and
+  HTTP server, runs them under one errgroup.
+- `internal/store` - SQLite (`modernc.org/sqlite`), embedded migrations in
+  `migrations/*.sql`, version in `PRAGMA user_version`. A new migration is a
+  new numbered file; never edit an applied one.
+- `internal/ics` - feed fetch (conditional GET, size cap, URL-free errors)
+  and parse into `ics.Event`, with TZID normalisation in `tz.go`.
+- `internal/gcal` - Calendar API client: calendars, import, tagged listing,
+  delete, rate-limit retry. Owns the tag key and the EXDATE /
+  `originalStartTime` rendering.
+- `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger`,
+  `SyncMapping`, `Delete`. Sync semantics live here, not in `rest`.
+  `Syncer.Calendar` is the one place that builds a user's Calendar client.
+- `internal/rest` - web UI (Go templates and vendored htmx in `web/`),
+  Google sign-in, session and CSRF, mapping handlers.
+- `internal/redact` - `redact.Secret` for every secret and every ICS URL.
+- `internal/allowlist` - `allowlist.Emails`, the `ALLOWED_EMAILS` match shared
+  by sign-in and sync.
+
+## Rules
+
+- ICS URLs and tokens are `redact.Secret`. Never put a URL in an error or a
+  log line; `ics.Fetch` rewraps `net/http` errors for this reason.
+- Every sync or delete of a mapping runs under `Syncer.mu`. Do not add a
+  second path that touches a mapping's events outside it.
+- Only events tagged with the mapping's ID are deleted. A change to listing
+  or deleting must keep that scope and the UID guard (`docs/design.md`,
+  "Collision guards").
+- A parse failure must fail the whole feed: skipping an event deletes its
+  copy.
+- Form errors in `rest` return 200, since htmx 2 does not swap 4xx.
+
+## Tests
+
+- `go test -race ./...` and `golangci-lint run` (`task test`, `task lint`).
+- `task run -- serve` runs with `.env`; `task build` builds `./bin/calsync`;
+  `task docker:build` builds the `:local` image.
+- Always pass `-f docker-bake.hcl` to `docker buildx bake`: without it bake
+  also reads `docker-compose.yml` and fails on its required env vars.
+- Calendar API: `internal/gcal/gcaltest` is an in-memory fake over
+  `httptest.Server`. Point a client at it with `Options()`; inject errors
+  with `Fail` or `Inject` (status, reason, query match, count). `gcal`, `mirror` and `rest` tests use it; there are no mocks
+  of our own types. The fake encodes assumptions about Google listed in
+  `docs/design.md`; change both together.
+- ICS parsing: fixtures in `internal/ics/testdata/*.ics`, one per case
+  (recurrence, overrides, cancelled, all-day, time zones, Windows TZIDs).
+- Fetch and Google OAuth endpoints are faked with `httptest`.
+- Store tests use a real SQLite file in `t.TempDir()`.

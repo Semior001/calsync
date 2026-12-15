@@ -1,0 +1,119 @@
+# Setup
+
+calsync needs a Google Cloud project with an OAuth client, a public URL
+behind a TLS proxy and a place for its SQLite database.
+
+## Google Cloud project
+
+1. Create a project in the [Google Cloud console](https://console.cloud.google.com/).
+2. Enable the Google Calendar API: APIs & Services, Library, "Google
+   Calendar API", Enable.
+3. Configure the OAuth consent screen (Google Auth Platform):
+   - User type "External", so personal Google accounts can sign in.
+   - Scopes: `openid`, `email` and `https://www.googleapis.com/auth/calendar`.
+     calsync asks for them at sign-in; listing them here shows them on the
+     consent screen.
+   - Publishing status "In production". In "Testing" Google expires refresh
+     tokens after 7 days, and every mapping then fails with "Google access
+     revoked or expired, sign in again".
+   - The calendar scope is sensitive. Without Google's verification, the
+     consent screen shows an "unverified app" warning. Users pass it with
+     "Advanced" and "Go to ...". This is fine for the few users of one
+     deployment.
+4. Create an OAuth client: Clients (or Credentials), Create client, type
+   "Web application".
+   - Authorized redirect URI: `<URL>/auth/callback`, for example
+     `https://calsync.example.com/auth/callback`. It must match `URL`
+     exactly, scheme and port included.
+   - Copy the client ID and the client secret into `GOOGLE_CLIENT_ID` and
+     `GOOGLE_CLIENT_SECRET`.
+
+Sign-in asks for offline access with forced consent, so Google returns a
+refresh token every time. calsync stores it and syncs in the background with
+it. A user who revokes calsync in their Google account signs in again to
+restore the sync.
+
+## Configuration
+
+Every option is a flag of `calsync serve` and an environment variable.
+`calsync serve --help` prints the current list.
+
+| env | flag | default | description |
+|---|---|---|---|
+| `GOOGLE_CLIENT_ID` | `--google.client-id` | required | OAuth client ID |
+| `GOOGLE_CLIENT_SECRET` | `--google.client-secret` | required | OAuth client secret |
+| `URL` | `--url` | required | public URL of the web UI, absolute `http` or `https`; the OAuth callback is `<URL>/auth/callback`; cookies are `Secure` when it is `https` |
+| `SESSION_SECRET` | `--session-secret` | required | signs the session, state and CSRF values; at least 32 characters, random, e.g. `openssl rand -hex 32` |
+| `ALLOWED_EMAILS` | `--allowed-emails` | required | Google accounts allowed to sign in, case-insensitive. Env: comma-separated; spaces around an entry are trimmed and empty entries dropped. Flag: one email per `--allowed-emails`, repeat it. At least one account is required |
+| `LISTEN` | `--listen` | `:8080` | address of the HTTP server |
+| `DB_PATH` | `--db-path` | `/data/calsync.db` | path of the SQLite database |
+| `SYNC_INTERVAL` | `--sync-interval` | `15m` | interval between syncs of all mappings, must be positive |
+| `LOG_LEVEL` | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
+
+`ALLOWED_EMAILS` is checked on every request and before every sync. When an
+email is removed and calsync restarts, that user is signed out at once and
+their mappings stop syncing. Their mappings and events stay until they are
+added back and delete them.
+
+Changing `SESSION_SECRET` signs everyone out. Stored refresh tokens stay
+valid.
+
+## Deploy with docker compose
+
+The image is `ghcr.io/semior001/calsync`. Tags: `main` and `sha-<commit>`
+for every push to `main`, `vX.Y.Z` and `latest` for release tags. A weekly
+`cleanup` workflow keeps the 10 newest `sha-*` images and deletes untagged
+ones. To pin a version, use `vX.Y.Z`.
+
+`docker-compose.yml` in the repo runs the `main` image:
+
+1. Copy `docker-compose.yml` to the host, e.g. `/srv/calsync/`.
+2. Next to it, write `.env` with `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
+   `URL`, `SESSION_SECRET` and `ALLOWED_EMAILS`. `.env.example` lists them.
+   Optional: `SYNC_INTERVAL`, `LOG_LEVEL`, and `CALSYNC_PORT`, the host port
+   of the web UI (default `8080`). Compose binds it to `127.0.0.1` only, so
+   plain HTTP is not reachable from other hosts.
+3. `docker compose up -d`.
+4. Point the TLS reverse proxy for `URL` at `127.0.0.1:<CALSYNC_PORT>`. A
+   proxy on another host or in a container network needs a different
+   `ports` entry in `docker-compose.yml`.
+
+Compose fails to start when a required variable is missing. The database
+lives in the `data` volume at `/data/calsync.db`. The container runs as
+UID 1000, which owns `/data`.
+
+calsync serves plain HTTP. Put it behind a proxy that terminates TLS: the
+session cookie is only marked `Secure` when `URL` is `https`.
+
+## Updater entry
+
+The `images` workflow builds every push to `main` and then calls
+`https://upd.semior.dev/update/calsync/<UPDATER_TOKEN>?async=1`. Two things
+make this work:
+
+- The GitHub repository secret `UPDATER_TOKEN` holds the updater key.
+- The updater on the host has a `calsync` task that pulls the image and
+  recreates the container, for example:
+
+  ```yaml
+  tasks:
+    - name: calsync
+      command: |
+        cd /srv/calsync
+        docker compose pull calsync
+        docker compose up -d calsync
+  ```
+
+The ghcr package must be readable by the host: make it public, or log the
+host into `ghcr.io` with a token that has `read:packages`.
+
+## Run locally
+
+Needs Go 1.27 or later and [Task](https://taskfile.dev). Without Task:
+`set -a; . ./.env; set +a; go run . serve`.
+
+1. Create a second OAuth client, or add `http://localhost:8080/auth/callback`
+   as a redirect URI of the existing one.
+2. `cp .env.example .env` and fill it in. It sets `URL=http://localhost:8080`
+   and `DB_PATH=./calsync.db`.
+3. `task run -- serve`.

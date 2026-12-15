@@ -1,0 +1,252 @@
+# Design
+
+calsync copies ICS feeds into native Google calendars. This document lists
+the sync rules and why they are so. The code is in `internal/mirror` (sync),
+`internal/ics` (fetch and parse) and `internal/gcal` (Calendar API).
+
+## Parts
+
+- One binary, one command: `calsync serve`. It runs the SQLite store, the
+  sync loop and the HTTP server, all bound to the signal context.
+- A mapping is one ICS URL and one Google calendar, owned by the user who
+  added it. Each sync acts with the owner's stored refresh token.
+- The sync loop is one goroutine. It syncs all mappings at start and on each
+  tick of `SYNC_INTERVAL`, and handles "sync now" requests in between. So a
+  mapping never syncs twice at once, and calsync does not burst the Google
+  rate limits. A call that still hits one (429, or 403 `rateLimitExceeded` /
+  `userRateLimitExceeded`) is retried twice, after 1s and 2s. After that the
+  sync fails and the next run starts again.
+- One sync or delete may take at most 15 minutes. The Google calls, the
+  token refresh and the feed fetch share this deadline. So a hung connection
+  cannot hold the mutex and stop the loop; the sync fails and the next run
+  starts again.
+- "Sync now" goes through a queue of 16. When it is full, the row shows
+  "busy, try again" and nothing is queued. A mapping already queued is not
+  queued again. A new mapping that finds the queue full syncs on the next
+  tick.
+- Mappings of an owner not in `ALLOWED_EMAILS` are not synced.
+- The sync package is `internal/mirror`, not `internal/sync`, so it does not
+  shadow the standard library `sync`.
+
+## Import by iCalUID
+
+Events are written with `events.import`. Google upserts an imported event by
+its `iCalUID`, so a repeat sync updates the copy and does not duplicate it.
+calsync stores no event IDs: Google is the record of what exists.
+
+Every imported event carries a private extended property
+`calsync-mapping=<mapping ID>`, the tag. calsync lists and deletes only
+events with its own mapping's tag. Events that a user or another app adds to
+the calendar are never deleted.
+
+## Collision guards
+
+`events.import` with a UID that already exists overwrites that event and
+puts the tag on it. A later sync could then delete it. Three guards stop
+calsync from taking over events it did not create:
+
+1. One mapping per calendar. `calendar_id` is UNIQUE in the store, and the
+   add form disables calendars that already have a mapping. Two feeds
+   therefore never fight over one calendar.
+2. UID check. Before the import of a UID that this mapping has not tagged
+   yet, calsync looks it up with `events.list?iCalUID=`. When any event with
+   that UID is untagged or tagged by another mapping, calsync skips the UID
+   and its overrides. The row then shows "N events skipped: UID already in
+   calendar". The note stays while the feed is unchanged.
+3. The primary calendar is labelled "not recommended" in the add form, and
+   the form defaults to a new calendar. A new calendar gets the time zone of
+   the user's primary calendar, so floating feed times are read in the
+   user's zone. A dedicated calendar per feed keeps
+   calsync's events apart from the user's own.
+
+## Sync steps
+
+For each mapping:
+
+1. Reload the mapping. A mapping deleted meanwhile is skipped.
+2. Refresh the owner's access token, build a Calendar client and read the
+   calendar time zone.
+3. Fetch the feed with the stored `ETag` and `Last-Modified`. A `304` ends
+   the sync as a success.
+4. Compare the sha256 of the body with the stored hash. Equal ends the sync
+   as a success, before parsing.
+5. Parse. List the tagged events. Zero parsed events while tagged events
+   exist is an error (see "Empty feed").
+6. Drop cancelled masters. Turn each cancelled override into an EXDATE of
+   its master.
+7. Clear the stored `ETag`, `Last-Modified` and hash. Build the live set of
+   (UID, RECURRENCE-ID) pairs.
+8. Delete each series that lost an override (see "Override reset").
+9. Import masters, then overrides. Overrides without a master in the feed
+   are skipped (see "Rejected events" for events Google refuses).
+10. Delete tagged events whose UID is not in the feed.
+11. Store `ETag`, `Last-Modified`, hash, sync time and the note of skipped
+    events, and clear `last_error`. A sync that ends at step 3 or 4 keeps
+    the stored note, since the applied feed is the same.
+
+The note is kept in its own `note` column, apart from `last_error`. The
+row shows the error when there is one, else the note. A failed sync does
+not touch the note.
+
+Any error stores `last_error` on the mapping. The loop goes on with the next
+mapping. An error before step 7 keeps the old `ETag`, `Last-Modified` and
+hash, so the next run retries. A sync stopped in steps 8 to 10 may leave the
+calendar half changed, for example a series deleted by the reset and not
+imported again. Step 7 already cleared `ETag`, `Last-Modified` and hash, so
+this also holds for a shutdown or a crash. The next run applies the feed in
+full, also when the feed comes back unchanged.
+
+## Rejected events
+
+An event can parse and still be refused by Google. When an import gets a
+`400`, the problem is the event itself. calsync skips that event and its
+overrides, imports the rest and deletes removed events. The row then shows
+"N events skipped: rejected by Google". The note stays while the feed is
+unchanged. A skipped event that was imported before keeps its old copy.
+
+Other import errors still fail the sync: `401`, `403`, `404`, `5xx`, rate
+limits after the retries, and a timeout. They are not about one event.
+
+The parser fixes the most common cause, an end before the start, before
+import. An all-day event that ends on or before its start date lasts one
+day. A timed event that ends before its start ends at its start.
+
+## Feed state: ETag, Last-Modified, hash
+
+The `ETag` and `Last-Modified` headers make a conditional GET possible. Many
+feed servers support neither, so calsync also stores a sha256 of the body.
+An identical body skips the sync. Large feeds otherwise cost hundreds of
+Calendar API calls per tick.
+
+The price: an event deleted by hand in Google comes back only when the feed
+changes. "Sync now" does not help, since the feed is still unchanged. To force
+it back, delete the mapping and add it again.
+
+## Cancelled events
+
+- A cancelled master (`STATUS:CANCELLED` without RECURRENCE-ID) is not
+  imported. When it was imported before, step 10 deletes it, as for a
+  removed event.
+- An override (cancelled or not) of a master without RRULE or RDATE is
+  skipped: Google has no instance for it to replace.
+- A cancelled override becomes an EXDATE of its master. Its instance then
+  never exists in Google. Importing a cancelled instance would depend on
+  how Google treats a cancelled exception; an EXDATE is deterministic.
+
+## Override reset
+
+When a feed removes an override, the instance must go back to the series
+rule. Re-importing the master keeps its existing exceptions, so the old
+override would stay. calsync deletes such a series, master and exceptions,
+and imports it again in the same sync.
+
+## Empty feed
+
+A broken upstream can return a valid but empty calendar. Without a guard,
+calsync would delete every copied event. So zero parsed events while tagged
+events exist is an error: "feed is empty, nothing deleted".
+
+A feed emptied on purpose stays in this state. The way out is to delete the
+mapping, which purges its events.
+
+Two related parse rules keep a bad feed from deleting events:
+
+- A body that does not end with `END:VCALENDAR` is an error. A truncated
+  download would otherwise parse as a shorter feed.
+- An event without UID or DTSTART, or with an unparsable time, fails the
+  whole feed. Skipping it would delete its copy.
+
+## Delete a mapping
+
+Delete removes every event tagged with the mapping, then the mapping row. If
+the purge fails, the row stays and shows the error, so the user can retry.
+When the calendar itself was deleted in Google, there is nothing to purge and
+the row is deleted.
+
+Delete and sync take the same mutex. A delete during a running sync waits
+for it to finish, so the sync cannot import events after the purge. With a
+large feed the request can take a while. The delete button shows
+"deleting..." meanwhile. This is accepted for a few users.
+
+calsync does not delete the Google calendar itself, also not one it
+created. The one exception: when the add form creates a calendar and then
+cannot save the mapping, it deletes that new, empty calendar.
+
+When the owner's Google access is revoked, delete cannot purge. The row then
+asks the user to sign in again.
+
+## Time zones
+
+- A `TZID` that is an IANA name is used as is.
+- A Windows zone name (Outlook and Exchange feeds) maps to its IANA name
+  through a table of common zones.
+- Any other `TZID` falls back to a fixed UTC offset: the `STANDARD` offset of
+  the feed's `VTIMEZONE`, or UTC when there is none. Limitation: a recurring
+  event in such a zone can shift by one hour across DST.
+- A time with `Z` gets time zone `UTC`.
+- A floating time (no `TZID`, no `Z`) takes the calendar-level
+  `X-WR-TIMEZONE` when it resolves. Otherwise it stays a wall-clock time and
+  gets the Google calendar's time zone.
+- Google rejects a recurring event without a start time zone. A recurring
+  event always gets one, `UTC` at worst.
+- EXDATE values and an override's `originalStartTime` are rendered in the
+  form of the master's start: dates for an all-day series, UTC instants for
+  a timed one. A date EXDATE on a timed series excludes the instance at the
+  series' time of day.
+- The binary embeds the zone database (`time/tzdata`), so the image needs no
+  zoneinfo package.
+
+## Errors and secrets
+
+- ICS URLs often carry a secret token. In memory they are `redact.Secret`,
+  so they never reach logs or stored errors. The UI shows the host only.
+  `net/http` errors embed the URL, so fetch errors are rewrapped without it.
+  Connection errors keep `host:port`.
+- Refresh tokens, the client secret and the session secret are
+  `redact.Secret` too.
+- SQLite keeps ICS URLs and refresh tokens in plain text. Protect the data
+  volume like a secret.
+- A refresh token that Google rejects (`invalid_grant`) is stored as "Google
+  access revoked or expired, sign in again". Sign-in stores the new token.
+
+## Web UI and auth
+
+- Sign-in uses Google OAuth with PKCE and a signed state cookie. calsync
+  asks for `openid`, `email` and the calendar scope, with offline access and
+  forced consent. It requires a verified email in `ALLOWED_EMAILS`
+  (case-insensitive) and a granted calendar scope.
+- An empty refresh token never overwrites a stored one. A sign-in that gives
+  no refresh token while none is stored asks the user to sign in again.
+- The session is an HMAC-signed cookie, valid 30 days. `SESSION_SECRET`
+  must have at least 32 characters; calsync refuses to start otherwise.
+- A request from htmx without a valid session gets `HX-Refresh: true`, so
+  the page reloads to the login page and a pending row stops polling. The allowlist is
+  checked on every request, so an email removed from `ALLOWED_EMAILS` loses
+  access as soon as calsync restarts with the new list.
+- Every POST and DELETE needs a CSRF token bound to the session.
+- Pages forbid framing (`X-Frame-Options: DENY`).
+- Form errors return 200 with the form rendered again, since htmx 2 does not
+  swap 4xx responses by default.
+
+## SSRF
+
+The server fetches any `http`, `https` or `webcal` URL that a signed-in user
+adds. Private and LAN addresses stay allowed, so LAN feeds work. This is
+accepted because only allowlisted users can add URLs. A feed body is capped
+at 10 MiB and a fetch at one minute.
+
+## Unverified Calendar API assumptions
+
+The tests run against `internal/gcal/gcaltest`, a fake of the Calendar API.
+The fake encodes assumptions about Google's behaviour that need a check
+against the real API. Each one has a fallback:
+
+| assumption | fallback |
+|---|---|
+| `events.import` updates an existing event when the feed changes without a SEQUENCE bump | delete and import the UID again |
+| importing an override (same iCalUID plus `originalStartTime`) creates an exception of the series | import overrides as separate events with a derived UID |
+| importing a master again keeps its existing exceptions | import overrides again after every master import |
+| importing a UID again after it was deleted brings it back | import with a bumped SEQUENCE |
+| `privateExtendedProperty` filtering works on imported events | list all events and filter in calsync |
+| `events.list` with `singleEvents=false` returns tagged exceptions as separate items with `recurringEventId` | list with `singleEvents=true` per tagged UID |
+| a rate-limited call answers 429, or 403 with `errors[].reason` `rateLimitExceeded` or `userRateLimitExceeded` | retry every 403 with a reason ending in `RateLimitExceeded` |
