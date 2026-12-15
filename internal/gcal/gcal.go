@@ -17,6 +17,17 @@ import (
 	"github.com/Semior001/calsync/internal/ics"
 )
 
+// tagKey is the private extended property marking events calsync imported;
+// its value is the mapping ID.
+const tagKey = "calsync-mapping"
+
+// retryAttempts and retryBase bound the retries of a rate-limited call:
+// waits of 1s and 2s before giving up.
+const (
+	retryAttempts = 3
+	retryBase     = time.Second
+)
+
 // Client calls the Google Calendar API on behalf of one user.
 type Client struct {
 	svc *calendar.Service
@@ -28,6 +39,24 @@ type Calendar struct {
 	Name     string
 	Primary  bool
 	TimeZone string
+}
+
+// Event is an event already in a calendar.
+type Event struct {
+	ID, ICalUID      string
+	RecurringEventID string // master event ID for an exception, empty otherwise
+	// OriginalStart is the replaced instance of an exception: YYYY-MM-DD for
+	// all-day series, the RFC 3339 UTC instant for timed ones. Empty otherwise.
+	OriginalStart string
+	Mapping       string // ID of the mapping that imported the event, empty when not tagged
+}
+
+// Target is where Import writes: a calendar, its time zone, used for
+// floating times, and the mapping whose tag the events get.
+type Target struct {
+	CalendarID string
+	TimeZone   string
+	MappingID  string
 }
 
 // NewClient makes a Client that sends requests through hc, which must
@@ -44,11 +73,14 @@ func NewClient(ctx context.Context, hc *http.Client, opts ...option.ClientOption
 // Calendars lists the calendars the user can write to.
 func (c *Client) Calendars(ctx context.Context) ([]Calendar, error) {
 	var res []Calendar
-	err := c.svc.CalendarList.List().MinAccessRole("writer").Pages(ctx, func(page *calendar.CalendarList) error {
-		for _, e := range page.Items {
-			res = append(res, Calendar{ID: e.Id, Name: e.Summary, Primary: e.Primary, TimeZone: e.TimeZone})
-		}
-		return nil
+	err := retry(ctx, func() error {
+		res = nil
+		return c.svc.CalendarList.List().MinAccessRole("writer").Pages(ctx, func(page *calendar.CalendarList) error {
+			res = append(res, lo.Map(page.Items, func(e *calendar.CalendarListEntry, _ int) Calendar {
+				return Calendar{ID: e.Id, Name: e.Summary, Primary: e.Primary, TimeZone: e.TimeZone}
+			})...)
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list calendars: %w", err)
@@ -56,49 +88,48 @@ func (c *Client) Calendars(ctx context.Context) ([]Calendar, error) {
 	return res, nil
 }
 
-// TimeZone returns the time zone of the calendar calID.
+// TimeZone returns the time zone of the calendar calID; "primary" names
+// the user's primary calendar.
 func (c *Client) TimeZone(ctx context.Context, calID string) (string, error) {
-	cal, err := c.svc.Calendars.Get(calID).Context(ctx).Do()
+	var cal *calendar.Calendar
+	err := retry(ctx, func() (err error) {
+		cal, err = c.svc.Calendars.Get(calID).Context(ctx).Do()
+		return err
+	})
 	if err != nil {
 		return "", fmt.Errorf("get calendar %s: %w", calID, err)
 	}
 	return cal.TimeZone, nil
 }
 
-// CreateCalendar creates a secondary calendar named name.
-func (c *Client) CreateCalendar(ctx context.Context, name string) (Calendar, error) {
-	cal, err := c.svc.Calendars.Insert(&calendar.Calendar{Summary: name}).Context(ctx).Do()
+// CreateCalendar creates a secondary calendar named name in time zone tz.
+func (c *Client) CreateCalendar(ctx context.Context, name, tz string) (Calendar, error) {
+	var cal *calendar.Calendar
+	err := retry(ctx, func() (err error) {
+		cal, err = c.svc.Calendars.Insert(&calendar.Calendar{Summary: name, TimeZone: tz}).Context(ctx).Do()
+		return err
+	})
 	if err != nil {
 		return Calendar{}, fmt.Errorf("insert calendar: %w", err)
 	}
 	return Calendar{ID: cal.Id, Name: cal.Summary, TimeZone: cal.TimeZone}, nil
 }
 
-// tagKey is the private extended property marking events calsync imported;
-// its value is the mapping ID.
-const tagKey = "calsync-mapping"
-
-// Event is an event already in a calendar.
-type Event struct {
-	ID, ICalUID      string
-	RecurringEventID string // master event ID for an exception, empty otherwise
-	// OriginalStart is the replaced instance of an exception: YYYY-MM-DD for
-	// all-day series, the RFC 3339 UTC instant for timed ones. Empty otherwise.
-	OriginalStart string
-	Mapping       string // ID of the mapping that imported the event, empty when not tagged
+// DeleteCalendar deletes the secondary calendar calID with its events.
+func (c *Client) DeleteCalendar(ctx context.Context, calID string) error {
+	err := retry(ctx, func() error { return c.svc.Calendars.Delete(calID).Context(ctx).Do() })
+	if err != nil {
+		return fmt.Errorf("delete calendar %s: %w", calID, err)
+	}
+	return nil
 }
 
-// Import creates or updates the copy of ev in calendar calID, tagged with
-// mappingID. tz is the calendar time zone, used for floating times.
-func (c *Client) Import(ctx context.Context, calID, mappingID, tz string, ev ics.Event) error {
-	// a floating time needs a zone, and Google rejects a recurring event
-	// without one
-	if tz == "" {
-		tz = "UTC"
-	}
-	loc, err := time.LoadLocation(tz)
+// Import creates or updates the copy of ev in the calendar of t, tagged
+// with the mapping of t.
+func (c *Client) Import(ctx context.Context, t Target, ev ics.Event) error {
+	tz, loc, err := calendarZone(t.TimeZone)
 	if err != nil {
-		return fmt.Errorf("load calendar time zone %q: %w", tz, err)
+		return fmt.Errorf("calendar zone: %w", err)
 	}
 
 	ce := &calendar.Event{
@@ -111,9 +142,9 @@ func (c *Client) Import(ctx context.Context, calID, mappingID, tz string, ev ics
 		Sequence:           int64(ev.Sequence),
 		Status:             "confirmed",
 		Transparency:       "opaque",
-		ExtendedProperties: &calendar.EventExtendedProperties{Private: map[string]string{tagKey: mappingID}},
+		ExtendedProperties: &calendar.EventExtendedProperties{Private: map[string]string{tagKey: t.MappingID}},
 	}
-	if ev.Status == "TENTATIVE" {
+	if ev.Status == ics.StatusTentative {
 		ce.Status = "tentative"
 	}
 	if ev.Transparent {
@@ -121,7 +152,9 @@ func (c *Client) Import(ctx context.Context, calID, mappingID, tz string, ev ics
 	}
 
 	if ev.RecurrenceID != nil {
-		ce.OriginalStartTime = originalStartTime(*ev.RecurrenceID, tz, loc)
+		if ce.OriginalStartTime, err = originalStartTime(*ev.RecurrenceID, tz); err != nil {
+			return fmt.Errorf("original start: %w", err)
+		}
 	} else {
 		ce.Recurrence = append(ce.Recurrence, ev.RRules...)
 		if len(ev.ExDates) > 0 {
@@ -129,7 +162,11 @@ func (c *Client) Import(ctx context.Context, calID, mappingID, tz string, ev ics
 		}
 	}
 
-	if _, err = c.svc.Events.Import(calID, ce).Context(ctx).Do(); err != nil {
+	err = retry(ctx, func() error {
+		_, err := c.svc.Events.Import(t.CalendarID, ce).Context(ctx).Do()
+		return err
+	})
+	if err != nil {
 		return fmt.Errorf("import event %s: %w", ev.UID, err)
 	}
 	return nil
@@ -158,7 +195,7 @@ func (c *Client) Tagged(ctx context.Context, calID, mappingID string) ([]Event, 
 // Delete removes event eventID from calendar calID. An event that is
 // already gone is not an error.
 func (c *Client) Delete(ctx context.Context, calID, eventID string) error {
-	err := c.svc.Events.Delete(calID, eventID).Context(ctx).Do()
+	err := retry(ctx, func() error { return c.svc.Events.Delete(calID, eventID).Context(ctx).Do() })
 	if gerr, ok := errors.AsType[*googleapi.Error](err); ok &&
 		(gerr.Code == http.StatusNotFound || gerr.Code == http.StatusGone) {
 		return nil
@@ -169,23 +206,41 @@ func (c *Client) Delete(ctx context.Context, calID, eventID string) error {
 	return nil
 }
 
+// DeleteEvents deletes events from calendar calID. An exception whose
+// master is deleted too goes with it and is not deleted on its own.
+func (c *Client) DeleteEvents(ctx context.Context, calID string, events []Event) error {
+	ids := lo.SliceToMap(events, func(e Event) (string, bool) { return e.ID, true })
+	for _, e := range events {
+		if e.RecurringEventID != "" && ids[e.RecurringEventID] {
+			continue
+		}
+		if err := c.Delete(ctx, calID, e.ID); err != nil {
+			return fmt.Errorf("delete %s: %w", e.ICalUID, err)
+		}
+	}
+	return nil
+}
+
 func (c *Client) list(ctx context.Context, call *calendar.EventsListCall) ([]Event, error) {
 	var res []Event
-	err := call.ShowDeleted(false).SingleEvents(false).Pages(ctx, func(page *calendar.Events) error {
-		res = append(res, lo.Map(page.Items, func(e *calendar.Event, _ int) Event {
-			ev := Event{ID: e.Id, ICalUID: e.ICalUID, RecurringEventID: e.RecurringEventId}
-			if e.ExtendedProperties != nil {
-				ev.Mapping = e.ExtendedProperties.Private[tagKey]
-			}
-			if o := e.OriginalStartTime; o != nil {
-				ev.OriginalStart = o.Date
-				if t, err := time.Parse(time.RFC3339, o.DateTime); err == nil {
-					ev.OriginalStart = t.UTC().Format(time.RFC3339)
+	err := retry(ctx, func() error {
+		res = nil
+		return call.ShowDeleted(false).SingleEvents(false).Pages(ctx, func(page *calendar.Events) error {
+			res = append(res, lo.Map(page.Items, func(e *calendar.Event, _ int) Event {
+				ev := Event{ID: e.Id, ICalUID: e.ICalUID, RecurringEventID: e.RecurringEventId}
+				if e.ExtendedProperties != nil {
+					ev.Mapping = e.ExtendedProperties.Private[tagKey]
 				}
-			}
-			return ev
-		})...)
-		return nil
+				if o := e.OriginalStartTime; o != nil {
+					ev.OriginalStart = o.Date
+					if t, err := time.Parse(time.RFC3339, o.DateTime); err == nil {
+						ev.OriginalStart = t.UTC().Format(time.RFC3339)
+					}
+				}
+				return ev
+			})...)
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -208,15 +263,20 @@ func eventTime(t ics.Time, tz string) *calendar.EventDateTime {
 
 // originalStartTime is the instance an override replaces, in the same form
 // as the master's start: a date for all-day series, an instant otherwise.
-func originalStartTime(rid ics.Time, tz string, loc *time.Location) *calendar.EventDateTime {
-	if rid.Date != "" {
-		return &calendar.EventDateTime{Date: rid.Date}
+// It is built from OriginalStart, so both always agree.
+func originalStartTime(rid ics.Time, tz string) (*calendar.EventDateTime, error) {
+	key, err := OriginalStart(rid, tz)
+	if err != nil {
+		return nil, err
 	}
-	zone := rid.TZID
-	if rid.Floating {
-		zone = tz
+	switch {
+	case rid.Date != "":
+		return &calendar.EventDateTime{Date: key}, nil
+	case rid.Floating:
+		return &calendar.EventDateTime{DateTime: key, TimeZone: tz}, nil
+	default:
+		return &calendar.EventDateTime{DateTime: key, TimeZone: rid.TZID}, nil
 	}
-	return &calendar.EventDateTime{DateTime: instant(rid, loc).UTC().Format(time.RFC3339), TimeZone: zone}
 }
 
 // OriginalStart is the Event.OriginalStart of the exception that an
@@ -228,14 +288,58 @@ func OriginalStart(rid ics.Time, tz string) (string, error) {
 	if !rid.Floating {
 		return rid.Time.UTC().Format(time.RFC3339), nil
 	}
+	_, loc, err := calendarZone(tz)
+	if err != nil {
+		return "", err
+	}
+	return instant(rid, loc).UTC().Format(time.RFC3339), nil
+}
+
+// calendarZone returns the zone name and location for a calendar time zone.
+// An empty zone is UTC: a floating time needs a zone, and Google rejects a
+// recurring event without one.
+func calendarZone(tz string) (string, *time.Location, error) {
 	if tz == "" {
 		tz = "UTC"
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		return "", fmt.Errorf("load calendar time zone %q: %w", tz, err)
+		return "", nil, fmt.Errorf("load calendar time zone %q: %w", tz, err)
 	}
-	return instant(rid, loc).UTC().Format(time.RFC3339), nil
+	return tz, loc, nil
+}
+
+// retry runs call again with exponential backoff while Google answers with
+// a rate limit error, at most retryAttempts times in all.
+func retry(ctx context.Context, call func() error) error {
+	for attempt := 0; ; attempt++ {
+		err := call()
+		if err == nil || attempt == retryAttempts-1 || !rateLimited(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(retryBase << attempt):
+		}
+	}
+}
+
+// rateLimited reports whether err is a Calendar API rate limit: 429, or
+// 403 with reason rateLimitExceeded or userRateLimitExceeded.
+func rateLimited(err error) bool {
+	gerr, ok := errors.AsType[*googleapi.Error](err)
+	switch {
+	case !ok:
+		return false
+	case gerr.Code == http.StatusTooManyRequests:
+		return true
+	case gerr.Code != http.StatusForbidden:
+		return false
+	}
+	return lo.ContainsBy(gerr.Errors, func(e googleapi.ErrorItem) bool {
+		return e.Reason == "rateLimitExceeded" || e.Reason == "userRateLimitExceeded"
+	})
 }
 
 // exdate renders the EXDATE line of a series: dates for an all-day series,
@@ -246,7 +350,7 @@ func exdate(start ics.Time, exdates []ics.Time, loc *time.Location) string {
 			if x.Date != "" {
 				return strings.ReplaceAll(x.Date, "-", "")
 			}
-			return instant(x, loc).Format("20060102")
+			return instant(x, loc).Format(ics.LayoutDate)
 		}), ",")
 	}
 
@@ -260,7 +364,7 @@ func exdate(start ics.Time, exdates []ics.Time, loc *time.Location) string {
 				at = time.Date(d.Year(), d.Month(), d.Day(), first.Hour(), first.Minute(), first.Second(), 0, first.Location())
 			}
 		}
-		return at.UTC().Format("20060102T150405Z")
+		return at.UTC().Format(ics.LayoutUTC)
 	}), ",")
 }
 

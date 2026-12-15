@@ -45,6 +45,53 @@ func TestOpen_MigrationsIdempotent(t *testing.T) {
 	assert.Equal(t, redact.Secret("rt"), u.RefreshToken)
 }
 
+func TestOpen_NoteMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "calsync.db")
+
+	// build a version 1 database by hand, as the first release left it
+	s := &Store{}
+	var err error
+	s.db, err = sql.Open("sqlite", "file:"+path)
+	require.NoError(t, err)
+	v1, err := migrations.ReadFile("migrations/0001_init.sql")
+	require.NoError(t, err)
+	require.NoError(t, s.apply(ctx, 1, string(v1)))
+	now := time.Now().UTC()
+	_, err = s.db.ExecContext(ctx, `INSERT INTO users (email, refresh_token, created_at, updated_at) VALUES ('a@x', 'rt', ?, ?)`, now, now)
+	require.NoError(t, err)
+	for id, lastError := range map[string]string{
+		"skip":   "2 events skipped: UID already in calendar",
+		"reject": "1 events skipped: rejected by Google",
+		"both":   "1 events skipped: UID already in calendar, 3 events skipped: rejected by Google",
+		"error":  "fetch feed: unexpected status 500",
+		"clean":  "",
+	} {
+		_, err = s.db.ExecContext(ctx, `INSERT INTO mappings (id, user_email, ics_url, calendar_id, calendar_name, last_error, created_at)
+			VALUES (?, 'a@x', 'https://x.test/f.ics', ?, 'n', ?, ?)`, id, "cal-"+id, lastError, now)
+		require.NoError(t, err)
+	}
+	require.NoError(t, s.db.Close())
+
+	s, err = Open(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	tests := []struct{ id, lastError, note string }{
+		{id: "skip", note: "2 events skipped: UID already in calendar"},
+		{id: "reject", note: "1 events skipped: rejected by Google"},
+		{id: "both", note: "1 events skipped: UID already in calendar, 3 events skipped: rejected by Google"},
+		{id: "error", lastError: "fetch feed: unexpected status 500"},
+		{id: "clean"},
+	}
+	for _, tt := range tests {
+		m, err := s.Mapping(ctx, tt.id)
+		require.NoError(t, err, tt.id)
+		assert.Equal(t, tt.lastError, m.LastError, tt.id)
+		assert.Equal(t, tt.note, m.Note, tt.id)
+	}
+}
+
 func TestOpen_Pragmas(t *testing.T) {
 	s, _ := openStore(t)
 	var fk int
@@ -174,16 +221,19 @@ func TestMappings(t *testing.T) {
 		assert.Equal(t, "Mon, 14 Dec 2026 10:00:00 GMT", m.LastModified)
 		assert.Equal(t, "h1", m.ContentHash)
 		assert.True(t, at.Equal(m.LastSync))
-		assert.Equal(t, "2 events skipped", m.LastError)
+		assert.Equal(t, "2 events skipped", m.Note)
+		assert.Empty(t, m.LastError, "a successful sync clears the error")
 	})
 
 	t.Run("record error keeps sync state", func(t *testing.T) {
 		s, a1, _, _ := seed(t)
-		require.NoError(t, s.RecordSync(ctx, a1.ID, SyncState{ETag: `"e1"`, ContentHash: "h1", LastSync: time.Now()}))
+		require.NoError(t, s.RecordSync(ctx, a1.ID, SyncState{ETag: `"e1"`, ContentHash: "h1", LastSync: time.Now(),
+			Note: "1 events skipped"}))
 		require.NoError(t, s.RecordError(ctx, a1.ID, "fetch: status 500"))
 		m, err := s.Mapping(ctx, a1.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "fetch: status 500", m.LastError)
+		assert.Equal(t, "1 events skipped", m.Note, "note of the applied feed kept")
 		assert.Equal(t, `"e1"`, m.ETag)
 		assert.Equal(t, "h1", m.ContentHash)
 		assert.False(t, m.LastSync.IsZero())
@@ -199,7 +249,7 @@ func TestMappings(t *testing.T) {
 		assert.Empty(t, m.ETag)
 		assert.Empty(t, m.LastModified)
 		assert.Empty(t, m.ContentHash)
-		assert.Equal(t, "1 events skipped", m.LastError, "last error kept")
+		assert.Equal(t, "1 events skipped", m.Note, "note kept")
 		assert.False(t, m.LastSync.IsZero(), "last good sync time kept")
 		require.ErrorIs(t, s.ResetFeed(ctx, "missing"), sql.ErrNoRows)
 	})

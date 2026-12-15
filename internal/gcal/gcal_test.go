@@ -1,6 +1,7 @@
 package gcal
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -54,6 +55,7 @@ func TestClient_Calendars(t *testing.T) {
 
 func TestClient_TimeZone(t *testing.T) {
 	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: "me@example.com", Primary: true, AccessRole: "owner", TimeZone: "Asia/Almaty"})
 	srv.AddCalendar(calendar.CalendarListEntry{Id: "a@group.calendar.google.com", Summary: "A", AccessRole: "owner", TimeZone: "Europe/Berlin"})
 	c := newTestClient(t, srv)
 
@@ -61,6 +63,12 @@ func TestClient_TimeZone(t *testing.T) {
 		tz, err := c.TimeZone(t.Context(), "a@group.calendar.google.com")
 		require.NoError(t, err)
 		assert.Equal(t, "Europe/Berlin", tz)
+	})
+
+	t.Run("primary calendar", func(t *testing.T) {
+		tz, err := c.TimeZone(t.Context(), "primary")
+		require.NoError(t, err)
+		assert.Equal(t, "Asia/Almaty", tz)
 	})
 
 	t.Run("unknown calendar", func(t *testing.T) {
@@ -77,10 +85,11 @@ func TestClient_CreateCalendar(t *testing.T) {
 		srv := gcaltest.NewServer(t, 0)
 		c := newTestClient(t, srv)
 
-		cal, err := c.CreateCalendar(t.Context(), "Team feed")
+		cal, err := c.CreateCalendar(t.Context(), "Team feed", "Asia/Almaty")
 		require.NoError(t, err)
 		assert.NotEmpty(t, cal.ID)
 		assert.Equal(t, "Team feed", cal.Name)
+		assert.Equal(t, "Asia/Almaty", cal.TimeZone, "time zone sent on insert")
 		assert.False(t, cal.Primary)
 
 		cals, err := c.Calendars(t.Context())
@@ -92,7 +101,7 @@ func TestClient_CreateCalendar(t *testing.T) {
 		srv := gcaltest.NewServer(t, 0)
 		srv.Fail(http.MethodPost, "/calendar/v3/calendars", http.StatusForbidden)
 
-		_, err := newTestClient(t, srv).CreateCalendar(t.Context(), "x")
+		_, err := newTestClient(t, srv).CreateCalendar(t.Context(), "x", "UTC")
 		require.ErrorContains(t, err, "insert calendar: ")
 		var gerr *googleapi.Error
 		require.ErrorAs(t, err, &gerr)
@@ -214,7 +223,7 @@ func TestClient_Import(t *testing.T) {
 			srv := gcaltest.NewServer(t, 0)
 			srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
 
-			require.NoError(t, newTestClient(t, srv).Import(t.Context(), calID, "m1", tt.tz, tt.ev))
+			require.NoError(t, newTestClient(t, srv).Import(t.Context(), Target{CalendarID: calID, TimeZone: tt.tz, MappingID: "m1"}, tt.ev))
 
 			events := srv.Events(calID)
 			require.Len(t, events, 1)
@@ -249,8 +258,8 @@ func TestClient_ImportOverride(t *testing.T) {
 		RRules:       []string{"RRULE:FREQ=WEEKLY;COUNT=4"}, // ignored on an override
 		RecurrenceID: &ics.Time{Time: time.Date(2026, 12, 14, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
 	}
-	require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", master))
-	require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", override))
+	require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "UTC", MappingID: "m1"}, master))
+	require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "UTC", MappingID: "m1"}, override))
 
 	events := srv.Events(calID)
 	require.Len(t, events, 2)
@@ -263,8 +272,8 @@ func TestClient_ImportOverride(t *testing.T) {
 	t.Run("repeat import updates instead of duplicating", func(t *testing.T) {
 		master.Summary = "Weekly v2"
 		override.Summary = "Moved v2"
-		require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", master))
-		require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", override))
+		require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "UTC", MappingID: "m1"}, master))
+		require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "UTC", MappingID: "m1"}, override))
 
 		again := srv.Events(calID)
 		require.Len(t, again, 2)
@@ -275,13 +284,13 @@ func TestClient_ImportOverride(t *testing.T) {
 	})
 
 	t.Run("floating and all-day overrides", func(t *testing.T) {
-		require.NoError(t, c.Import(t.Context(), calID, "m1", "Europe/Berlin", ics.Event{
+		require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "Europe/Berlin", MappingID: "m1"}, ics.Event{
 			UID: "float@test", Status: "CONFIRMED",
 			Start:        ics.Time{Time: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), Floating: true},
 			End:          ics.Time{Time: time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC), Floating: true},
 			RecurrenceID: &ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true},
 		}))
-		require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+		require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m1"}, ics.Event{
 			UID: "day@test", Status: "CONFIRMED",
 			Start:        ics.Time{Date: "2026-12-26"},
 			End:          ics.Time{Date: "2026-12-27"},
@@ -333,7 +342,7 @@ func TestClient_ImportErrors(t *testing.T) {
 		srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
 		srv.Fail(http.MethodPost, "/calendar/v3/calendars/feed/events/import", http.StatusForbidden)
 
-		err := newTestClient(t, srv).Import(t.Context(), calID, "m1", "", ev)
+		err := newTestClient(t, srv).Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m1"}, ev)
 		require.ErrorContains(t, err, "import event a@test: ")
 		var gerr *googleapi.Error
 		require.ErrorAs(t, err, &gerr)
@@ -342,7 +351,7 @@ func TestClient_ImportErrors(t *testing.T) {
 
 	t.Run("unknown calendar time zone", func(t *testing.T) {
 		srv := gcaltest.NewServer(t, 0)
-		err := newTestClient(t, srv).Import(t.Context(), calID, "m1", "Nowhere/City", ev)
+		err := newTestClient(t, srv).Import(t.Context(), Target{CalendarID: calID, TimeZone: "Nowhere/City", MappingID: "m1"}, ev)
 		require.ErrorContains(t, err, `load calendar time zone "Nowhere/City"`)
 		assert.Empty(t, srv.Calls())
 	})
@@ -373,7 +382,7 @@ func TestClient_ByUID(t *testing.T) {
 
 	handID := srv.AddEvent(calID, calendar.Event{ICalUID: "hand@test", Summary: "by hand"})
 	srv.AddEvent(calID, calendar.Event{ICalUID: "other@test"})
-	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+	require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m1"}, ics.Event{
 		UID: "ours@test", Start: ics.Time{Date: "2026-12-10"}, End: ics.Time{Date: "2026-12-11"},
 	}))
 
@@ -418,22 +427,22 @@ func TestClient_Tagged(t *testing.T) {
 	day := func(uid, date string) ics.Event {
 		return ics.Event{UID: uid, Start: ics.Time{Date: date}, End: ics.Time{Date: date}}
 	}
-	require.NoError(t, c.Import(t.Context(), calID, "m2", "", day("m2@test", "2026-12-10")))
+	require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m2"}, day("m2@test", "2026-12-10")))
 	for _, uid := range []string{"a@test", "b@test"} {
-		require.NoError(t, c.Import(t.Context(), calID, "m1", "", day(uid, "2026-12-10")))
+		require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m1"}, day(uid, "2026-12-10")))
 	}
-	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+	require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m1"}, ics.Event{
 		UID: "rec@test", RRules: []string{"RRULE:FREQ=DAILY"},
 		Start: ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
 		End:   ics.Time{Time: time.Date(2026, 12, 7, 11, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
 	}))
-	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+	require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m1"}, ics.Event{
 		UID:          "rec@test",
 		Start:        ics.Time{Time: time.Date(2026, 12, 8, 12, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
 		End:          ics.Time{Time: time.Date(2026, 12, 8, 13, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
 		RecurrenceID: &ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
 	}))
-	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+	require.NoError(t, c.Import(t.Context(), Target{CalendarID: calID, TimeZone: "", MappingID: "m1"}, ics.Event{
 		UID: "day@test", Start: ics.Time{Date: "2026-12-26"}, End: ics.Time{Date: "2026-12-27"},
 		RecurrenceID: &ics.Time{Date: "2026-12-25"},
 	}))
@@ -461,6 +470,27 @@ func TestClient_Tagged(t *testing.T) {
 	})
 }
 
+func TestClient_DeleteCalendar(t *testing.T) {
+	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: "keep", AccessRole: "owner"})
+	srv.AddCalendar(calendar.CalendarListEntry{Id: "gone", AccessRole: "owner"})
+	c := newTestClient(t, srv)
+
+	t.Run("removes the calendar", func(t *testing.T) {
+		require.NoError(t, c.DeleteCalendar(t.Context(), "gone"))
+		assert.Nil(t, srv.Calendar("gone"))
+		assert.NotNil(t, srv.Calendar("keep"))
+	})
+
+	t.Run("api error is wrapped", func(t *testing.T) {
+		err := c.DeleteCalendar(t.Context(), "never-existed")
+		require.ErrorContains(t, err, "delete calendar never-existed: ")
+		var gerr *googleapi.Error
+		require.ErrorAs(t, err, &gerr)
+		assert.Equal(t, http.StatusNotFound, gerr.Code)
+	})
+}
+
 func TestClient_Delete(t *testing.T) {
 	const calID = "feed"
 	srv := gcaltest.NewServer(t, 0)
@@ -478,7 +508,8 @@ func TestClient_Delete(t *testing.T) {
 	})
 
 	t.Run("missing event is ok", func(t *testing.T) {
-		require.NoError(t, c.Delete(t.Context(), calID, gone))
+		require.NoError(t, c.Delete(t.Context(), calID, "never-existed"))
+		assert.Equal(t, "DELETE /calendar/v3/calendars/feed/events/never-existed", srv.Calls()[len(srv.Calls())-1])
 	})
 
 	t.Run("410 gone is ok", func(t *testing.T) {
@@ -494,4 +525,137 @@ func TestClient_Delete(t *testing.T) {
 		require.ErrorAs(t, err, &gerr)
 		assert.Equal(t, http.StatusInternalServerError, gerr.Code)
 	})
+}
+
+func TestClient_DeleteEvents(t *testing.T) {
+	const calID = "feed"
+	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+	c := newTestClient(t, srv)
+
+	master := srv.AddEvent(calID, calendar.Event{ICalUID: "rec@test"})
+	srv.AddEvent(calID, calendar.Event{ICalUID: "rec@test", RecurringEventId: master})
+	lone := srv.AddEvent(calID, calendar.Event{ICalUID: "lone@test", RecurringEventId: "other-master"})
+	keep := srv.AddEvent(calID, calendar.Event{ICalUID: "keep@test"})
+
+	all, err := c.ByUID(t.Context(), calID, "rec@test")
+	require.NoError(t, err)
+	loneEv, err := c.ByUID(t.Context(), calID, "lone@test")
+	require.NoError(t, err)
+
+	before := len(srv.Calls())
+	require.NoError(t, c.DeleteEvents(t.Context(), calID, append(all, loneEv...)))
+
+	events := srv.Events(calID)
+	require.Len(t, events, 1)
+	assert.Equal(t, keep, events[0].Id)
+	assert.Equal(t, []string{
+		"DELETE /calendar/v3/calendars/feed/events/" + master,
+		"DELETE /calendar/v3/calendars/feed/events/" + lone,
+	}, srv.Calls()[before:], "an exception goes with its master, one without it is deleted alone")
+
+	t.Run("error names the uid", func(t *testing.T) {
+		id := srv.AddEvent(calID, calendar.Event{ICalUID: "bad@test"})
+		srv.Fail(http.MethodDelete, "/calendar/v3/calendars/feed/events/"+id, http.StatusInternalServerError)
+		err := c.DeleteEvents(t.Context(), calID, []Event{{ID: id, ICalUID: "bad@test"}})
+		require.ErrorContains(t, err, "delete bad@test: delete event "+id+": ")
+	})
+}
+
+func TestClient_RateLimitRetry(t *testing.T) {
+	const path = "/calendar/v3/calendars/feed"
+	newSrv := func(t *testing.T) (*gcaltest.Server, *Client) {
+		t.Helper()
+		srv := gcaltest.NewServer(t, 0)
+		srv.AddCalendar(calendar.CalendarListEntry{Id: "feed", AccessRole: "owner", TimeZone: "UTC"})
+		return srv, newTestClient(t, srv)
+	}
+	calls := func(srv *gcaltest.Server) int {
+		n := 0
+		for _, c := range srv.Calls() {
+			if c == http.MethodGet+" "+path {
+				n++
+			}
+		}
+		return n
+	}
+
+	tests := []struct {
+		name    string
+		failure gcaltest.Failure
+		calls   int
+		wantErr bool
+	}{
+		{name: "429 retried", failure: gcaltest.Failure{Status: http.StatusTooManyRequests, Times: 1}, calls: 2},
+		{name: "403 rate limit retried",
+			failure: gcaltest.Failure{Status: http.StatusForbidden, Reason: "rateLimitExceeded", Times: 2}, calls: 3},
+		{name: "403 user rate limit retried",
+			failure: gcaltest.Failure{Status: http.StatusForbidden, Reason: "userRateLimitExceeded", Times: 1}, calls: 2},
+		{name: "gives up after three attempts",
+			failure: gcaltest.Failure{Status: http.StatusTooManyRequests}, calls: 3, wantErr: true},
+		{name: "403 without rate limit reason not retried",
+			failure: gcaltest.Failure{Status: http.StatusForbidden, Reason: "forbidden"}, calls: 1, wantErr: true},
+		{name: "500 not retried", failure: gcaltest.Failure{Status: http.StatusInternalServerError}, calls: 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			srv, c := newSrv(t)
+			srv.Inject(http.MethodGet, path, tt.failure)
+
+			tz, err := c.TimeZone(t.Context(), "feed")
+			assert.Equal(t, tt.calls, calls(srv))
+			if tt.wantErr {
+				var gerr *googleapi.Error
+				require.ErrorAs(t, err, &gerr)
+				assert.Equal(t, tt.failure.Status, gerr.Code)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "UTC", tz)
+		})
+	}
+
+	t.Run("stops waiting on cancel", func(t *testing.T) {
+		t.Parallel()
+		srv, c := newSrv(t)
+		srv.Inject(http.MethodGet, path, gcaltest.Failure{Status: http.StatusTooManyRequests})
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := c.TimeZone(ctx, "feed")
+		var gerr *googleapi.Error
+		require.ErrorAs(t, err, &gerr, "the last API error is returned")
+		assert.Equal(t, http.StatusTooManyRequests, gerr.Code)
+		assert.Equal(t, 1, calls(srv))
+		assert.Less(t, time.Since(start), retryBase, "backoff cut short")
+	})
+
+	t.Run("event import retried", func(t *testing.T) {
+		t.Parallel()
+		srv, c := newSrv(t)
+		srv.Inject(http.MethodPost, path+"/events/import", gcaltest.Failure{Status: http.StatusTooManyRequests, Times: 1})
+
+		ev := ics.Event{UID: "a@test", Start: ics.Time{Date: "2026-12-16"}, End: ics.Time{Date: "2026-12-17"}}
+		require.NoError(t, c.Import(t.Context(), Target{CalendarID: "feed", TimeZone: "UTC", MappingID: "m1"}, ev))
+		assert.Len(t, srv.Events("feed"), 1)
+	})
+}
+
+func TestFake_RejectsExpandedListing(t *testing.T) {
+	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: "feed", AccessRole: "owner"})
+	c := newTestClient(t, srv)
+	for _, call := range []*calendar.EventsListCall{
+		c.svc.Events.List("feed").SingleEvents(true),
+		c.svc.Events.List("feed").ShowDeleted(true),
+	} {
+		_, err := call.Do()
+		var gerr *googleapi.Error
+		require.ErrorAs(t, err, &gerr)
+		assert.Equal(t, http.StatusBadRequest, gerr.Code)
+	}
+	_, err := c.Tagged(t.Context(), "feed", "m1")
+	require.NoError(t, err, "calsync lists with singleEvents=false and showDeleted=false")
 }

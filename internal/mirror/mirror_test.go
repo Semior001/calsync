@@ -1,17 +1,22 @@
 package mirror
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
@@ -34,16 +39,42 @@ const (
 type feedServer struct {
 	*httptest.Server
 
-	mu     sync.Mutex
-	body   string
-	etag   string
-	status int // overrides the response status when set
+	mu           sync.Mutex
+	body         string
+	etag         string
+	lastModified string
+	status       int // overrides the response status when set
+	notModified  int // 304 answers sent so far
+
+	// when set, a request signals entered and waits for release
+	entered, release chan struct{}
+}
+
+// hold makes the next requests block until the returned func is called.
+func (f *feedServer) hold() (entered <-chan struct{}, release func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entered, f.release = make(chan struct{}, 1), make(chan struct{})
+	return f.entered, sync.OnceFunc(func() { close(f.release) })
 }
 
 func (f *feedServer) set(body, etag string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.body, f.etag, f.status = body, etag, 0
+}
+
+// setLastModified serves body with a Last-Modified date and no ETag.
+func (f *feedServer) setLastModified(body, lastModified string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.body, f.etag, f.lastModified, f.status = body, "", lastModified, 0
+}
+
+func (f *feedServer) notModifiedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.notModified
 }
 
 func (f *feedServer) fail(status int) {
@@ -82,6 +113,17 @@ func newEnv(t *testing.T) *env {
 	feed := &feedServer{}
 	feed.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		feed.mu.Lock()
+		entered, release := feed.entered, feed.release
+		feed.mu.Unlock()
+		if entered != nil {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+
+		feed.mu.Lock()
 		defer feed.mu.Unlock()
 		if r.URL.Path != feedPath {
 			http.NotFound(w, r)
@@ -93,22 +135,38 @@ func newEnv(t *testing.T) *env {
 		}
 		if feed.etag != "" {
 			if r.Header.Get("If-None-Match") == feed.etag {
+				feed.notModified++
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
 			w.Header().Set("ETag", feed.etag)
 		}
+		if feed.lastModified != "" {
+			if r.Header.Get("If-Modified-Since") == feed.lastModified {
+				feed.notModified++
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Last-Modified", feed.lastModified)
+		}
 		_, _ = fmt.Fprint(w, feed.body)
 	}))
 	t.Cleanup(feed.Close)
 
-	tok := &tokenServer{status: http.StatusOK, body: `{"access_token":"access","token_type":"Bearer","expires_in":3600}`}
+	tok := &tokenServer{status: http.StatusOK}
 	tok.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok.mu.Lock()
 		defer tok.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(tok.status)
-		_, _ = fmt.Fprint(w, tok.body)
+		if tok.body != "" {
+			_, _ = fmt.Fprint(w, tok.body)
+			return
+		}
+		// the access token names the refresh token, so calendar calls show
+		// whose credentials they use
+		_, _ = fmt.Fprintf(w, `{"access_token":"access-%s","token_type":"Bearer","expires_in":3600}`,
+			r.PostFormValue("refresh_token"))
 	}))
 	t.Cleanup(tok.Close)
 
@@ -132,6 +190,7 @@ func newEnv(t *testing.T) *env {
 		},
 		Fetcher:      &ics.Fetcher{Client: feed.Client(), MaxSize: 1 << 20},
 		CalendarOpts: cal.Options(),
+		Allowed:      []string{email},
 	})
 	return &env{store: st, cal: cal, feed: feed, token: tok, syncer: s, m: m}
 }
@@ -224,11 +283,83 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		calls := e.eventCalls()
 
 		m := e.sync(t)
+		assert.Equal(t, 1, e.feed.notModifiedCount(), "etag sent, feed answered 304")
 		assert.Equal(t, calls, e.eventCalls(), "no event calls on 304")
 		assert.Empty(t, m.LastError)
 		assert.Equal(t, `"v1"`, m.ETag)
 		assert.Equal(t, first.ContentHash, m.ContentHash)
 		assert.False(t, m.LastSync.Before(first.LastSync))
+	})
+
+	t.Run("last-modified stored and sent", func(t *testing.T) {
+		e := newEnv(t)
+		const lm = "Tue, 15 Dec 2026 10:00:00 GMT"
+		e.feed.setLastModified(vcal(single("a@test")), lm)
+		first := e.sync(t)
+		assert.Equal(t, lm, first.LastModified)
+		assert.Empty(t, first.ETag)
+		calls := e.eventCalls()
+
+		m := e.sync(t)
+		assert.Equal(t, 1, e.feed.notModifiedCount(), "If-Modified-Since sent, feed answered 304")
+		assert.Equal(t, calls, e.eventCalls())
+		assert.Equal(t, lm, m.LastModified)
+	})
+
+	t.Run("same hash stores the new validators", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		first := e.sync(t)
+		calls := e.eventCalls()
+
+		e.feed.set(vcal(single("a@test")), `"v2"`)
+		m := e.sync(t)
+		assert.Zero(t, e.feed.notModifiedCount(), "new etag, so a full answer")
+		assert.Equal(t, calls, e.eventCalls(), "same body, nothing imported")
+		assert.Equal(t, `"v2"`, m.ETag)
+		assert.Equal(t, first.ContentHash, m.ContentHash)
+	})
+
+	t.Run("same hash keeps the skip note", func(t *testing.T) {
+		e := newEnv(t)
+		e.cal.AddEvent(calID, calendar.Event{ICalUID: "a@test", Summary: "Mine"})
+		e.feed.set(vcal(single("a@test")), "")
+		require.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).Note)
+		assert.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).Note)
+	})
+
+	t.Run("calendar calls use the owner's refresh token", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		assert.Equal(t, []string{"Bearer access-" + refreshToken}, lo.Uniq(e.cal.Tokens()))
+	})
+
+	t.Run("owner not allowed is skipped", func(t *testing.T) {
+		e := newEnv(t)
+		e.syncer.Allowed = []string{"other@example.com"}
+		e.feed.set(vcal(single("a@test")), "")
+		m := e.sync(t)
+		assert.True(t, m.LastSync.IsZero())
+		assert.Empty(t, e.cal.Calls())
+	})
+
+	t.Run("override of a non-recurring master skipped", func(t *testing.T) {
+		e := newEnv(t)
+		override := vevent("UID:a@test", "RECURRENCE-ID:20261216T090000Z",
+			"DTSTART:20261216T110000Z", "DTEND:20261216T120000Z", "SUMMARY:Moved")
+		cancelled := vevent("UID:b@test", "RECURRENCE-ID:20261216T090000Z",
+			"DTSTART:20261216T090000Z", "STATUS:CANCELLED")
+		e.feed.set(vcal(single("a@test"), override, single("b@test"), cancelled), "")
+
+		m := e.sync(t)
+		assert.Empty(t, m.LastError)
+		events := e.events()
+		require.Len(t, events, 2)
+		for _, ev := range events {
+			assert.Nil(t, ev.OriginalStartTime, ev.ICalUID)
+			assert.Empty(t, ev.Recurrence, "no EXDATE without a rule: %s", ev.ICalUID)
+		}
 	})
 
 	t.Run("same hash skips without parsing", func(t *testing.T) {
@@ -247,8 +378,23 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		e := newEnv(t)
 		e.cal.AddEvent(calID, calendar.Event{ICalUID: "a@test", Summary: "Mine"})
 		e.feed.set(vcal(single("a@test")), `"v1"`)
-		require.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).LastError)
-		assert.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).LastError)
+		require.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).Note)
+		assert.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).Note)
+	})
+
+	t.Run("skip note survives a failed fetch of the same feed", func(t *testing.T) {
+		e := newEnv(t)
+		e.cal.AddEvent(calID, calendar.Event{ICalUID: "a@test", Summary: "Mine"})
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		require.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).Note)
+
+		e.feed.fail(http.StatusInternalServerError)
+		require.Equal(t, "fetch feed: unexpected status 500", e.sync(t).LastError)
+
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		m := e.sync(t)
+		assert.Empty(t, m.LastError)
+		assert.Equal(t, "1 events skipped: UID already in calendar", m.Note)
 	})
 
 	t.Run("removed uid deleted", func(t *testing.T) {
@@ -271,7 +417,7 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		e.feed.set(vcal(single("a@test"), single("b@test")), "")
 
 		m := e.sync(t)
-		assert.Equal(t, "1 events skipped: UID already in calendar", m.LastError)
+		assert.Equal(t, "1 events skipped: UID already in calendar", m.Note)
 		mine := e.byUID("a@test")
 		require.Len(t, mine, 1)
 		assert.Equal(t, "Mine", mine[0].Summary)
@@ -354,7 +500,7 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		e.feed.set(vcal(series, seriesOverride, single("a@test")), "")
 
 		m := e.sync(t)
-		assert.Equal(t, "1 events skipped: UID already in calendar", m.LastError)
+		assert.Equal(t, "1 events skipped: UID already in calendar", m.Note)
 		mine := e.byUID("series@test")
 		require.Len(t, mine, 1)
 		assert.Equal(t, "Mine", mine[0].Summary)
@@ -367,7 +513,7 @@ func TestSyncer_SyncMapping(t *testing.T) {
 			ExtendedProperties: &calendar.EventExtendedProperties{Private: map[string]string{"calsync-mapping": "other"}}})
 		e.feed.set(vcal(single("a@test")), "")
 
-		assert.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).LastError)
+		assert.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).Note)
 		assert.Equal(t, "Other", e.byUID("a@test")[0].Summary)
 	})
 
@@ -475,7 +621,12 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		assert.Empty(t, e.cal.Calls())
 	})
 
-	t.Run("stored error contains no ics url or token", func(t *testing.T) {
+	t.Run("stored error and logs contain no ics url or token", func(t *testing.T) {
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
 		for name, setup := range map[string]func(e *env){
 			"feed unreachable":  func(e *env) { e.feed.Close() },
 			"feed status":       func(e *env) { e.feed.fail(http.StatusNotFound) },
@@ -491,6 +642,11 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 				assert.NotContains(t, m.LastError, "client-secret")
 			})
 		}
+
+		require.Contains(t, logs.String(), "sync failed", "failures are logged")
+		assert.NotContains(t, logs.String(), "private-feed-token")
+		assert.NotContains(t, logs.String(), refreshToken)
+		assert.NotContains(t, logs.String(), "client-secret")
 	})
 
 	t.Run("calendar api error stored", func(t *testing.T) {
@@ -503,11 +659,242 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		assert.Empty(t, m.ContentHash, "hash not stored, so the next run retries")
 	})
 
+	t.Run("calendar api step failures stored", func(t *testing.T) {
+		const events = "/calendar/v3/calendars/" + calID + "/events"
+		tests := map[string]struct {
+			prepare func(e *env) // runs after a first good sync
+			method  string
+			path    string
+			failure gcaltest.Failure
+			want    string
+			applied bool // the step runs after the calendar may have changed
+		}{
+			"time zone": {
+				method: http.MethodGet, path: "/calendar/v3/calendars/" + calID,
+				failure: gcaltest.Failure{Status: http.StatusNotFound}, want: "calendar time zone: ",
+			},
+			"tagged": {
+				method: http.MethodGet, path: events,
+				failure: gcaltest.Failure{Status: http.StatusInternalServerError, Query: "privateExtendedProperty"},
+				want:    "list tagged events: ",
+			},
+			"uid check": {
+				method: http.MethodGet, path: events,
+				failure: gcaltest.Failure{Status: http.StatusInternalServerError, Query: "iCalUID"},
+				want:    "check uid: ", applied: true,
+			},
+			"reset series": {
+				prepare: func(e *env) { e.feed.set(vcal(series, single("a@test")), "") },
+				method:  http.MethodDelete, path: events + "/",
+				failure: gcaltest.Failure{Status: http.StatusInternalServerError},
+				want:    "reset series: ", applied: true,
+			},
+			"delete removed": {
+				prepare: func(e *env) { e.feed.set(vcal(series, seriesOverride), "") },
+				method:  http.MethodDelete, path: events + "/",
+				failure: gcaltest.Failure{Status: http.StatusInternalServerError},
+				want:    "delete removed events: ", applied: true,
+			},
+		}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				e := newEnv(t)
+				e.feed.set(vcal(series, seriesOverride, single("a@test")), "")
+				first := e.sync(t)
+				require.Empty(t, first.LastError)
+
+				e.feed.set(vcal(series, seriesOverride, single("a@test"), single("b@test")), "")
+				if tt.prepare != nil {
+					tt.prepare(e)
+				}
+				path := tt.path
+				if strings.HasSuffix(path, "/") {
+					// fail the delete of the event the step removes
+					uid := "series@test"
+					if name == "delete removed" {
+						uid = "a@test"
+					}
+					path += e.byUID(uid)[0].Id
+				}
+				e.cal.Inject(tt.method, path, tt.failure)
+
+				m := e.sync(t)
+				assert.Contains(t, m.LastError, tt.want)
+				if tt.applied {
+					assert.Empty(t, m.ContentHash, "hash dropped, so the next run applies the feed in full")
+					return
+				}
+				assert.Equal(t, first.ContentHash, m.ContentHash, "hash kept, so the next run retries")
+			})
+		}
+	})
+
+	t.Run("half-applied sync is applied again when the old feed returns", func(t *testing.T) {
+		e := newEnv(t)
+		feedA := vcal(series, seriesOverride, single("a@test"))
+		e.feed.set(feedA, `"a"`)
+		require.Empty(t, e.sync(t).LastError)
+		require.Len(t, e.byUID("series@test"), 2)
+
+		// the override is gone, so the series is reset, and its import fails
+		e.feed.set(vcal(series, single("a@test")), `"b"`)
+		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
+			gcaltest.Failure{Status: http.StatusInternalServerError, Body: `"iCalUID":"series@test"`, Times: 1})
+		m := e.sync(t)
+		require.Contains(t, m.LastError, "import master: ")
+		require.Empty(t, e.byUID("series@test"), "reset deleted the series")
+		assert.Empty(t, m.ETag)
+		assert.Empty(t, m.ContentHash)
+
+		e.feed.set(feedA, `"a"`)
+		m = e.sync(t)
+		assert.Empty(t, m.LastError)
+		assert.Len(t, e.byUID("series@test"), 2, "series and override restored")
+	})
+
+	t.Run("sync cancelled mid-apply is applied again when the old feed returns", func(t *testing.T) {
+		e := newEnv(t)
+		feedA := vcal(series, seriesOverride, single("a@test"))
+		e.feed.set(feedA, `"a"`)
+		require.Empty(t, e.sync(t).LastError)
+		require.Len(t, e.byUID("series@test"), 2)
+
+		// shutdown lands right after the reset deleted the series
+		e.feed.set(vcal(series, single("a@test")), `"b"`)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = context.WithValue(ctx, oauth2.HTTPClient,
+			&http.Client{Transport: &cancelTransport{method: http.MethodDelete, cancel: cancel}})
+		require.ErrorIs(t, e.syncer.SyncMapping(ctx, e.m.ID), context.Canceled, "error not recorded on a cancelled ctx")
+		require.Empty(t, e.byUID("series@test"), "reset deleted the series")
+		m := e.mapping(t, e.m.ID)
+		assert.Empty(t, m.ETag)
+		assert.Empty(t, m.ContentHash)
+
+		e.feed.set(feedA, `"a"`)
+		m = e.sync(t)
+		assert.Empty(t, m.LastError)
+		assert.Len(t, e.byUID("series@test"), 2, "series and override restored")
+	})
+
+	t.Run("event rejected by google is skipped and counted", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("gone@test")), "")
+		require.Empty(t, e.sync(t).LastError)
+
+		bad := vevent("UID:bad@test", "DTSTART;TZID=Europe/Berlin:20261207T100000",
+			"DTEND;TZID=Europe/Berlin:20261207T110000", "RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Bad")
+		badOverride := vevent("UID:bad@test", "RECURRENCE-ID;TZID=Europe/Berlin:20261214T100000",
+			"DTSTART;TZID=Europe/Berlin:20261214T120000", "DTEND;TZID=Europe/Berlin:20261214T130000")
+		e.feed.set(vcal(bad, badOverride, single("a@test"), single("new@test")), "")
+		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
+			gcaltest.Failure{Status: http.StatusBadRequest, Reason: "timeRangeEmpty", Body: `"iCalUID":"bad@test"`})
+
+		m := e.sync(t)
+		assert.Equal(t, "1 events skipped: rejected by Google", m.Note)
+		assert.NotEmpty(t, m.ContentHash)
+		assert.Len(t, e.byUID("a@test"), 1)
+		assert.Len(t, e.byUID("new@test"), 1, "events after the rejected one imported")
+		assert.Empty(t, e.byUID("gone@test"), "removed events deleted")
+		assert.Empty(t, e.byUID("bad@test"))
+		imports := lo.Filter(e.cal.Calls(), func(c string, _ int) bool { return strings.HasSuffix(c, "/events/import") })
+		assert.Len(t, imports, 2+3, "the override of a rejected master is not sent")
+
+		assert.Equal(t, "1 events skipped: rejected by Google", e.sync(t).Note, "note kept while the feed is unchanged")
+	})
+
+	t.Run("server error on one import still fails the sync", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
+			gcaltest.Failure{Status: http.StatusInternalServerError, Body: `"iCalUID":"a@test"`})
+
+		m := e.sync(t)
+		assert.Contains(t, m.LastError, "import master: import event a@test: ")
+		assert.Empty(t, e.byUID("b@test"))
+	})
+
+	t.Run("guard and rejection notes joined", func(t *testing.T) {
+		e := newEnv(t)
+		e.cal.AddEvent(calID, calendar.Event{ICalUID: "taken@test"})
+		e.feed.set(vcal(single("taken@test"), single("bad@test")), "")
+		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
+			gcaltest.Failure{Status: http.StatusBadRequest, Body: `"iCalUID":"bad@test"`})
+
+		assert.Equal(t, "1 events skipped: UID already in calendar, 1 events skipped: rejected by Google", e.sync(t).Note)
+	})
+
 	t.Run("mapping deleted between listing and sync is skipped", func(t *testing.T) {
 		e := newEnv(t)
 		require.NoError(t, e.store.DeleteMapping(t.Context(), e.m.ID))
 		require.NoError(t, e.syncer.SyncMapping(t.Context(), e.m.ID))
 		assert.Empty(t, e.cal.Calls())
+	})
+}
+
+// deadlineTransport records whether each request carried a context deadline.
+type deadlineTransport struct {
+	mu        sync.Mutex
+	deadlines []time.Time // zero for a request without deadline
+}
+
+func (d *deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	dl, _ := r.Context().Deadline()
+	d.mu.Lock()
+	d.deadlines = append(d.deadlines, dl)
+	d.mu.Unlock()
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// cancelTransport calls cancel once a request with method is answered.
+type cancelTransport struct {
+	method string
+	cancel context.CancelFunc
+}
+
+func (c *cancelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if r.Method == c.method {
+		c.cancel()
+	}
+	return resp, err
+}
+
+func TestSyncer_Timeout(t *testing.T) {
+	assertBounded := func(t *testing.T, d *deadlineTransport, start time.Time) {
+		t.Helper()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		require.NotEmpty(t, d.deadlines)
+		for _, dl := range d.deadlines {
+			require.False(t, dl.IsZero(), "request without deadline")
+			assert.WithinDuration(t, start.Add(syncTimeout), dl, time.Minute)
+		}
+	}
+
+	t.Run("sync", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		tr := &deadlineTransport{}
+		e.syncer.Fetcher = &ics.Fetcher{Client: &http.Client{Transport: tr}, MaxSize: 1 << 20}
+		// token refresh and Calendar API calls go through the client in the context
+		ctx := context.WithValue(t.Context(), oauth2.HTTPClient, &http.Client{Transport: tr})
+
+		start := time.Now()
+		require.NoError(t, e.syncer.SyncMapping(ctx, e.m.ID))
+		assert.Len(t, tr.deadlines, 6, "token, time zone, feed, tagged, uid check, import")
+		assertBounded(t, tr, start)
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		e := newEnv(t)
+		tr := &deadlineTransport{}
+		ctx := context.WithValue(t.Context(), oauth2.HTTPClient, &http.Client{Transport: tr})
+
+		start := time.Now()
+		require.NoError(t, e.syncer.Delete(ctx, e.m.ID))
+		assert.Len(t, tr.deadlines, 2, "token, tagged")
+		assertBounded(t, tr, start)
 	})
 }
 
@@ -520,7 +907,7 @@ func TestSyncer_Delete(t *testing.T) {
 		e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
 		e.sync(t)
 		require.Len(t, e.events(), 5)
-		e.syncer.pending[e.m.ID] = true
+		require.True(t, e.syncer.Trigger(e.m.ID))
 
 		require.NoError(t, e.syncer.Delete(t.Context(), e.m.ID))
 		events := e.events()
@@ -529,7 +916,7 @@ func TestSyncer_Delete(t *testing.T) {
 		assert.Equal(t, "other@test", events[1].ICalUID)
 		_, err := e.store.Mapping(t.Context(), e.m.ID)
 		require.ErrorContains(t, err, "no rows")
-		assert.False(t, e.syncer.pending[e.m.ID])
+		assert.False(t, e.syncer.Pending(e.m.ID))
 	})
 
 	t.Run("purge failure keeps the row", func(t *testing.T) {
@@ -562,8 +949,166 @@ func TestSyncer_Delete(t *testing.T) {
 	t.Run("revoked access keeps the row", func(t *testing.T) {
 		e := newEnv(t)
 		e.token.set(http.StatusBadRequest, `{"error":"invalid_grant"}`)
-		require.ErrorIs(t, e.syncer.Delete(t.Context(), e.m.ID), errAccessRevoked)
+		require.ErrorIs(t, e.syncer.Delete(t.Context(), e.m.ID), ErrAccessRevoked)
 		_, err := e.store.Mapping(t.Context(), e.m.ID)
 		require.NoError(t, err)
+	})
+}
+
+// addMapping adds a mapping of owner into a new calendar calID, reading
+// the feed at path of the test feed server.
+func (e *env) addMapping(t *testing.T, owner, calID, path string) store.Mapping {
+	t.Helper()
+	e.cal.AddCalendar(calendar.CalendarListEntry{Id: calID, Summary: calID, AccessRole: "owner", TimeZone: "UTC"})
+	require.NoError(t, e.store.UpsertUser(t.Context(), owner, refreshToken))
+	m, err := e.store.CreateMapping(t.Context(), store.Mapping{
+		UserEmail: owner, ICSURL: redact.Secret(e.feed.URL + path), CalendarID: calID, CalendarName: calID,
+	})
+	require.NoError(t, err)
+	return m
+}
+
+// mapping returns the stored state of mapping id.
+func (e *env) mapping(t *testing.T, id string) store.Mapping {
+	t.Helper()
+	m, err := e.store.Mapping(t.Context(), id)
+	require.NoError(t, err)
+	return m
+}
+
+// run starts the sync loop, stopped at the end of the test. The returned
+// channel is closed when Run returns.
+func (e *env) run(t *testing.T) (cancel context.CancelFunc, done <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	ch := make(chan struct{})
+	go func() {
+		defer close(ch)
+		e.syncer.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-ch
+	})
+	return cancel, ch
+}
+
+func TestSyncer_Run(t *testing.T) {
+	const wait, tick = 5 * time.Second, 10 * time.Millisecond
+
+	t.Run("trigger syncs one mapping", func(t *testing.T) {
+		e := newEnv(t)
+		e.syncer.Interval, e.syncer.Allowed = time.Hour, []string{"USER@example.com"}
+		e.feed.set(vcal(single("a@test")), "")
+		e.run(t)
+		require.Eventually(t, func() bool { return len(e.events()) == 1 }, wait, tick, "initial sync")
+
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		require.Eventually(t, func() bool { return len(e.events()) == 2 && !e.syncer.Pending(e.m.ID) }, wait, tick)
+	})
+
+	t.Run("full queue returns false and marks nothing pending", func(t *testing.T) {
+		e := newEnv(t)
+		for i := range triggerQueue {
+			id := fmt.Sprintf("m%d", i)
+			require.True(t, e.syncer.Trigger(id))
+			assert.True(t, e.syncer.Pending(id))
+		}
+		assert.False(t, e.syncer.Trigger("extra"))
+		assert.False(t, e.syncer.Pending("extra"))
+	})
+
+	t.Run("repeat trigger keeps one queued sync and the pending mark", func(t *testing.T) {
+		e := newEnv(t)
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		assert.Len(t, e.syncer.trigger, 1, "queued once")
+		assert.True(t, e.syncer.Pending(e.m.ID))
+	})
+
+	t.Run("trigger of a deleted mapping clears pending", func(t *testing.T) {
+		e := newEnv(t)
+		e.syncer.Interval = time.Hour
+		require.True(t, e.syncer.Trigger("missing"))
+		e.run(t)
+		require.Eventually(t, func() bool { return !e.syncer.Pending("missing") }, wait, tick)
+	})
+
+	t.Run("failing mapping records error while next one syncs", func(t *testing.T) {
+		e := newEnv(t)
+		e.syncer.Interval, e.syncer.Allowed = time.Hour, []string{email}
+		bad := e.addMapping(t, email, "bad-cal", "/missing.ics")
+		e.feed.set(vcal(single("a@test")), "")
+		e.run(t)
+
+		require.Eventually(t, func() bool {
+			return e.mapping(t, bad.ID).LastError != "" && !e.mapping(t, e.m.ID).LastSync.IsZero()
+		}, wait, tick)
+		assert.Equal(t, "fetch feed: unexpected status 404", e.mapping(t, bad.ID).LastError)
+		assert.Empty(t, e.mapping(t, e.m.ID).LastError)
+		assert.Len(t, e.events(), 1)
+	})
+
+	t.Run("owner removed from allowlist is skipped", func(t *testing.T) {
+		e := newEnv(t)
+		e.syncer.Interval, e.syncer.Allowed = time.Hour, []string{email}
+		other := e.addMapping(t, "other@example.com", "other-cal", feedPath)
+		e.feed.set(vcal(single("a@test")), "")
+		// triggers run in order after the initial pass, so once both are
+		// no longer pending the skipped mapping had every chance to sync
+		require.True(t, e.syncer.Trigger(other.ID))
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		e.run(t)
+
+		require.Eventually(t, func() bool {
+			return !e.syncer.Pending(other.ID) && !e.syncer.Pending(e.m.ID)
+		}, wait, tick)
+		assert.False(t, e.mapping(t, e.m.ID).LastSync.IsZero())
+		assert.True(t, e.mapping(t, other.ID).LastSync.IsZero())
+		assert.Empty(t, e.cal.Events("other-cal"))
+	})
+
+	t.Run("delete during a running sync leaves no tagged events", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
+		entered, release := e.feed.hold()
+		t.Cleanup(release)
+
+		synced := make(chan error, 1)
+		go func() { synced <- e.syncer.SyncMapping(t.Context(), e.m.ID) }()
+		<-entered
+
+		var deleted atomic.Bool
+		deleteErr := make(chan error, 1)
+		go func() {
+			deleteErr <- e.syncer.Delete(t.Context(), e.m.ID)
+			deleted.Store(true)
+		}()
+		require.Never(t, deleted.Load, 100*time.Millisecond, tick, "delete waits for the running sync")
+
+		release()
+		require.NoError(t, <-synced)
+		require.NoError(t, <-deleteErr)
+		assert.Empty(t, e.events())
+		_, err := e.store.Mapping(t.Context(), e.m.ID)
+		require.ErrorContains(t, err, "no rows")
+	})
+
+	t.Run("returns after cancel", func(t *testing.T) {
+		e := newEnv(t)
+		e.syncer.Interval, e.syncer.Allowed = tick, []string{email}
+		e.feed.set(vcal(single("a@test")), "")
+		cancel, done := e.run(t)
+
+		// each pass reads the calendar time zone once: initial plus two ticks
+		passes := func() int { return lo.Count(e.cal.Calls(), "GET /calendar/v3/calendars/"+calID) }
+		require.Eventually(t, func() bool { return passes() >= 3 }, wait, tick)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(wait):
+			t.Fatal("Run did not return after cancel")
+		}
 	})
 }

@@ -20,22 +20,30 @@ import (
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 
+	"github.com/Semior001/calsync/internal/allowlist"
 	"github.com/Semior001/calsync/internal/gcal"
 	"github.com/Semior001/calsync/internal/ics"
 	"github.com/Semior001/calsync/internal/store"
 )
 
-// msgAccessRevoked is stored for a mapping whose owner's refresh token
-// Google no longer accepts.
-const msgAccessRevoked = "Google access revoked or expired, sign in again"
+// MsgAccessRevoked is the user-facing text for ErrAccessRevoked, stored as
+// the last error of a mapping whose owner's refresh token Google no longer
+// accepts.
+const MsgAccessRevoked = "Google access revoked or expired, sign in again"
 
-// skipNote ends the note stored when the UID guard skipped events.
-const skipNote = " events skipped: UID already in calendar"
+// syncTimeout bounds the Google and feed calls of one sync or delete, so a
+// hung connection cannot hold the mutex and stop the worker; a large feed
+// takes a few minutes.
+const syncTimeout = 15 * time.Minute
 
-var (
-	errAccessRevoked = errors.New("refresh token rejected: invalid_grant")
-	errEmptyFeed     = errors.New("feed is empty, nothing deleted")
-)
+// triggerQueue is how many "sync now" requests may wait for the worker.
+const triggerQueue = 16
+
+// ErrAccessRevoked means Google rejected the user's refresh token; the user
+// has to sign in again.
+var ErrAccessRevoked = errors.New("refresh token rejected: invalid_grant")
+
+var errEmptyFeed = errors.New("feed is empty, nothing deleted")
 
 // Config holds the dependencies of a Syncer.
 type Config struct {
@@ -44,7 +52,7 @@ type Config struct {
 	Fetcher      *ics.Fetcher
 	CalendarOpts []option.ClientOption // e.g. the endpoint of a fake API
 	Interval     time.Duration
-	Allowed      []string // emails whose mappings are synced
+	Allowed      allowlist.Emails // emails whose mappings are synced
 }
 
 // Syncer copies the feed of each mapping into its calendar. Operations on
@@ -54,18 +62,99 @@ type Syncer struct {
 
 	mu sync.Mutex // held for every per-mapping operation
 
+	trigger chan string // mapping IDs to sync now, read by Run
+
 	pendingMu sync.Mutex
 	pending   map[string]bool // mapping IDs waiting for a triggered sync
 }
 
 // NewSyncer makes a Syncer.
 func NewSyncer(cfg Config) *Syncer {
-	return &Syncer{Config: cfg, pending: map[string]bool{}}
+	return &Syncer{Config: cfg, trigger: make(chan string, triggerQueue), pending: map[string]bool{}}
+}
+
+// Run syncs every mapping now and on each tick of Interval, and the
+// mappings passed to Trigger in between, one at a time, until ctx is done.
+func (s *Syncer) Run(ctx context.Context) {
+	s.syncAll(ctx)
+
+	tick := time.NewTicker(s.Interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			s.syncAll(ctx)
+		case id := <-s.trigger:
+			s.syncTriggered(ctx, id)
+		}
+	}
+}
+
+// Trigger queues mapping id for a sync and marks it pending. A mapping
+// already pending is not queued again, so its mark lasts until the queued
+// sync is done. It returns false, marking nothing, when the queue is full.
+func (s *Syncer) Trigger(id string) bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.pending[id] {
+		return true
+	}
+	select {
+	case s.trigger <- id:
+		s.pending[id] = true
+		return true
+	default:
+		return false
+	}
+}
+
+// Pending reports whether mapping id waits for a triggered sync.
+func (s *Syncer) Pending(id string) bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.pending[id]
+}
+
+// syncAll syncs every mapping; a failure of one mapping does not stop the
+// others.
+func (s *Syncer) syncAll(ctx context.Context) {
+	ms, err := s.Store.AllMappings(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "list mappings", "error", err)
+		return
+	}
+	for _, m := range ms {
+		if ctx.Err() != nil {
+			return
+		}
+		if err = s.SyncMapping(ctx, m.ID); err != nil {
+			slog.ErrorContext(ctx, "sync mapping", "mapping", m.ID, "error", err)
+		}
+	}
+}
+
+// syncTriggered syncs mapping id and clears its pending mark.
+func (s *Syncer) syncTriggered(ctx context.Context, id string) {
+	defer s.clearPending(id)
+
+	if err := s.SyncMapping(ctx, id); err != nil {
+		slog.ErrorContext(ctx, "sync triggered mapping", "mapping", id, "error", err)
+	}
+}
+
+// clearPending drops the pending mark of mapping id.
+func (s *Syncer) clearPending(id string) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	delete(s.pending, id)
 }
 
 // SyncMapping syncs mapping id. A failed sync is stored as the mapping's
 // last error, keeping the previous feed state so the next run retries; the
-// returned error is only about the store. A deleted mapping is skipped.
+// returned error is only about the store. A deleted mapping, or one whose
+// owner is not in Allowed, is skipped.
 func (s *Syncer) SyncMapping(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -77,18 +166,27 @@ func (s *Syncer) SyncMapping(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("load mapping: %w", err)
 	}
+	if !s.Allowed.Contains(m.UserEmail) {
+		return nil
+	}
 
-	st, err := s.sync(ctx, m)
-	if err != nil {
-		slog.WarnContext(ctx, "sync failed", "mapping", id, "error", err)
-		msg := err.Error()
-		if errors.Is(err, errAccessRevoked) {
-			msg = msgAccessRevoked
+	recordError := func(serr error) error {
+		slog.WarnContext(ctx, "sync failed", "mapping", id, "error", serr)
+		msg := serr.Error()
+		if errors.Is(serr, ErrAccessRevoked) {
+			msg = MsgAccessRevoked
 		}
-		if err = s.Store.RecordError(ctx, id, msg); err != nil {
+		if err := s.Store.RecordError(ctx, id, msg); err != nil {
 			return fmt.Errorf("record error: %w", err)
 		}
 		return nil
+	}
+
+	sctx, cancel := context.WithTimeout(ctx, syncTimeout)
+	defer cancel()
+	st, err := s.sync(sctx, m)
+	if err != nil {
+		return recordError(err)
 	}
 
 	if err = s.Store.RecordSync(ctx, id, st); err != nil {
@@ -103,12 +201,15 @@ func (s *Syncer) Delete(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
+	defer cancel()
+
 	m, err := s.Store.Mapping(ctx, id)
 	if err != nil {
 		return fmt.Errorf("load mapping: %w", err)
 	}
 
-	gc, err := s.calendar(ctx, m.UserEmail)
+	gc, err := s.Calendar(ctx, m.UserEmail)
 	if err != nil {
 		return fmt.Errorf("calendar client: %w", err)
 	}
@@ -121,7 +222,7 @@ func (s *Syncer) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("list tagged events: %w", err)
 	}
-	if err = deleteEvents(ctx, gc, m.CalendarID, tagged); err != nil {
+	if err = gc.DeleteEvents(ctx, m.CalendarID, tagged); err != nil {
 		return fmt.Errorf("purge events: %w", err)
 	}
 
@@ -129,15 +230,13 @@ func (s *Syncer) Delete(ctx context.Context, id string) error {
 		return fmt.Errorf("delete mapping: %w", err)
 	}
 
-	s.pendingMu.Lock()
-	delete(s.pending, id)
-	s.pendingMu.Unlock()
+	s.clearPending(id)
 	return nil
 }
 
 // sync copies the feed of m into its calendar and returns the state to store.
 func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, error) {
-	gc, err := s.calendar(ctx, m.UserEmail)
+	gc, err := s.Calendar(ctx, m.UserEmail)
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("calendar client: %w", err)
 	}
@@ -152,11 +251,9 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 		return store.SyncState{}, fmt.Errorf("fetch feed: %w", err)
 	}
 
-	// an unchanged feed keeps the skip note of the sync that imported it
-	unchanged := store.SyncState{ETag: m.ETag, LastModified: m.LastModified, ContentHash: m.ContentHash, LastSync: time.Now()}
-	if strings.HasSuffix(m.LastError, skipNote) {
-		unchanged.Note = m.LastError
-	}
+	// an unchanged feed keeps the note of the sync that applied it
+	unchanged := store.SyncState{ETag: m.ETag, LastModified: m.LastModified, ContentHash: m.ContentHash,
+		LastSync: time.Now(), Note: m.Note}
 	if feed.NotModified {
 		return unchanged, nil
 	}
@@ -183,42 +280,111 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 		return store.SyncState{}, errEmptyFeed
 	}
 
-	skipped, err := s.apply(ctx, gc, m, tz, events, tagged)
-	if err != nil {
-		return store.SyncState{}, err
+	// a half-applied feed must be applied again even if it comes back
+	// unchanged, so its validators and hash are dropped before the first
+	// calendar change; a successful sync stores them again
+	if err = s.Store.ResetFeed(ctx, m.ID); err != nil {
+		return store.SyncState{}, fmt.Errorf("reset feed state: %w", err)
 	}
 
-	st := store.SyncState{ETag: feed.ETag, LastModified: feed.LastModified, ContentHash: hash, LastSync: time.Now()}
-	if skipped > 0 {
-		st.Note = fmt.Sprintf("%d%s", skipped, skipNote)
+	t := target{gc: gc, Target: gcal.Target{CalendarID: m.CalendarID, TimeZone: tz, MappingID: m.ID}}
+	skipped, rejected, err := t.apply(ctx, events, tagged)
+	if err != nil {
+		return store.SyncState{}, fmt.Errorf("apply events: %w", err)
 	}
-	return st, nil
+
+	notes := make([]string, 0, 2)
+	if skipped > 0 {
+		notes = append(notes, fmt.Sprintf("%d events skipped: UID already in calendar", skipped))
+	}
+	if rejected > 0 {
+		notes = append(notes, fmt.Sprintf("%d events skipped: rejected by Google", rejected))
+	}
+	return store.SyncState{ETag: feed.ETag, LastModified: feed.LastModified, ContentHash: hash, LastSync: time.Now(),
+		Note: strings.Join(notes, ", ")}, nil
 }
 
 // instance identifies an event in a calendar: a master has an empty
 // originalStart, an exception the normalised instance it replaces.
 type instance struct{ uid, originalStart string }
 
-// apply brings the tagged events of m in line with the feed events and
-// returns how many feed events the UID guard skipped.
-func (s *Syncer) apply(ctx context.Context, gc *gcal.Client, m store.Mapping, tz string,
-	events []ics.Event, tagged []gcal.Event) (skipped int, err error) {
-	masters, overrides := splitEvents(ctx, m.ID, events)
+// target is the calendar a sync writes to, with the owner's client.
+type target struct {
+	gcal.Target
+	gc *gcal.Client
+}
+
+// apply brings the tagged events of the mapping in line with the feed
+// events. It returns how many feed events the UID guard skipped and how
+// many Google rejected.
+func (t target) apply(ctx context.Context, events []ics.Event, tagged []gcal.Event) (skipped, rejected int, err error) {
+	masters, overrides := splitEvents(ctx, t.MappingID, events)
 
 	live := make(map[instance]bool, len(masters)+len(overrides))
 	for _, ev := range masters {
 		live[instance{uid: ev.UID}] = true
 	}
 	for _, ev := range overrides {
-		orig, err := gcal.OriginalStart(*ev.RecurrenceID, tz)
+		orig, err := gcal.OriginalStart(*ev.RecurrenceID, t.TimeZone)
 		if err != nil {
-			return 0, fmt.Errorf("override %s: %w", ev.UID, err)
+			return 0, 0, fmt.Errorf("override %s: %w", ev.UID, err)
 		}
 		live[instance{uid: ev.UID, originalStart: orig}] = true
 	}
 
-	// a series that lost an override is deleted and imported again, since
-	// re-importing the master keeps the exception
+	if err = t.resetSeries(ctx, live, tagged); err != nil {
+		return 0, 0, fmt.Errorf("reset series: %w", err)
+	}
+
+	ours := lo.SliceToMap(tagged, func(e gcal.Event) (string, bool) { return e.ICalUID, true })
+	// UIDs whose master is not in the calendar, so their overrides are not
+	// imported either
+	absent := map[string]bool{}
+	for _, ev := range masters {
+		if !ours[ev.UID] {
+			existing, err := t.gc.ByUID(ctx, t.CalendarID, ev.UID)
+			if err != nil {
+				return 0, 0, fmt.Errorf("check uid: %w", err)
+			}
+			if lo.ContainsBy(existing, func(e gcal.Event) bool { return e.Mapping != t.MappingID }) {
+				slog.InfoContext(ctx, "event skipped, uid already in calendar", "mapping", t.MappingID, "uid", ev.UID)
+				absent[ev.UID] = true
+				skipped++
+				continue
+			}
+		}
+		imported, err := t.importEvent(ctx, ev)
+		if err != nil {
+			return 0, 0, fmt.Errorf("import master: %w", err)
+		}
+		if !imported {
+			absent[ev.UID] = true
+			rejected++
+		}
+	}
+	for _, ev := range overrides {
+		if absent[ev.UID] {
+			continue
+		}
+		imported, err := t.importEvent(ctx, ev)
+		if err != nil {
+			return 0, 0, fmt.Errorf("import override: %w", err)
+		}
+		if !imported {
+			rejected++
+		}
+	}
+
+	removed := lo.Filter(tagged, func(e gcal.Event, _ int) bool { return !live[instance{uid: e.ICalUID}] })
+	if err = t.gc.DeleteEvents(ctx, t.CalendarID, removed); err != nil {
+		return 0, 0, fmt.Errorf("delete removed events: %w", err)
+	}
+	return skipped, rejected, nil
+}
+
+// resetSeries deletes each series that lost an override, so it is imported
+// again: re-importing the master keeps the exception.
+func (t target) resetSeries(ctx context.Context, live map[instance]bool, tagged []gcal.Event) error {
 	reset := map[string]bool{}
 	for _, e := range tagged {
 		if e.OriginalStart != "" && live[instance{uid: e.ICalUID}] &&
@@ -227,53 +393,29 @@ func (s *Syncer) apply(ctx context.Context, gc *gcal.Client, m store.Mapping, tz
 		}
 	}
 	toReset := lo.Filter(tagged, func(e gcal.Event, _ int) bool { return reset[e.ICalUID] })
-	if err = deleteEvents(ctx, gc, m.CalendarID, toReset); err != nil {
-		return 0, fmt.Errorf("reset series: %w", err)
-	}
+	return t.gc.DeleteEvents(ctx, t.CalendarID, toReset)
+}
 
-	ours := lo.SliceToMap(tagged, func(e gcal.Event) (string, bool) { return e.ICalUID, true })
-	foreign := map[string]bool{}
-	for _, ev := range masters {
-		if !ours[ev.UID] {
-			existing, err := gc.ByUID(ctx, m.CalendarID, ev.UID)
-			if err != nil {
-				return 0, fmt.Errorf("check uid: %w", err)
-			}
-			if lo.ContainsBy(existing, func(e gcal.Event) bool { return e.Mapping != m.ID }) {
-				slog.InfoContext(ctx, "event skipped, uid already in calendar", "mapping", m.ID, "uid", ev.UID)
-				foreign[ev.UID] = true
-				skipped++
-				continue
-			}
-		}
-		if err = gc.Import(ctx, m.CalendarID, m.ID, tz, ev); err != nil {
-			return 0, fmt.Errorf("import master: %w", err)
-		}
+// importEvent imports ev and reports whether Google took it. A 400 is about
+// the event itself: it is skipped, so one bad event does not block the rest
+// of the feed.
+func (t target) importEvent(ctx context.Context, ev ics.Event) (bool, error) {
+	err := t.gc.Import(ctx, t.Target, ev)
+	if gerr, ok := errors.AsType[*googleapi.Error](err); ok && gerr.Code == http.StatusBadRequest {
+		slog.WarnContext(ctx, "event rejected by google", "mapping", t.MappingID, "uid", ev.UID, "error", err)
+		return false, nil
 	}
-	for _, ev := range overrides {
-		if foreign[ev.UID] {
-			continue
-		}
-		if err = gc.Import(ctx, m.CalendarID, m.ID, tz, ev); err != nil {
-			return 0, fmt.Errorf("import override: %w", err)
-		}
-	}
-
-	removed := lo.Filter(tagged, func(e gcal.Event, _ int) bool { return !live[instance{uid: e.ICalUID}] })
-	if err = deleteEvents(ctx, gc, m.CalendarID, removed); err != nil {
-		return 0, fmt.Errorf("delete removed events: %w", err)
-	}
-	return skipped, nil
+	return err == nil, err
 }
 
 // splitEvents returns the live masters and overrides of a feed. Cancelled
 // masters are dropped, a cancelled override becomes an EXDATE of its master
-// so the instance is never imported, and an override without a master is
-// skipped.
+// so the instance is never imported, and an override without a recurring
+// master is skipped: Google has no instance for it to replace.
 func splitEvents(ctx context.Context, mappingID string, events []ics.Event) (masters, overrides []ics.Event) {
 	idx := map[string]int{}
 	for _, ev := range events {
-		if ev.RecurrenceID != nil || ev.Status == "CANCELLED" {
+		if ev.RecurrenceID != nil || ev.Status == ics.StatusCancelled {
 			continue
 		}
 		if _, dup := idx[ev.UID]; !dup {
@@ -290,7 +432,9 @@ func splitEvents(ctx context.Context, mappingID string, events []ics.Event) (mas
 		switch {
 		case !ok:
 			slog.InfoContext(ctx, "override without master skipped", "mapping", mappingID, "uid", ev.UID)
-		case ev.Status == "CANCELLED":
+		case len(masters[i].RRules) == 0:
+			slog.InfoContext(ctx, "override of a non-recurring master skipped", "mapping", mappingID, "uid", ev.UID)
+		case ev.Status == ics.StatusCancelled:
 			masters[i].ExDates = append(masters[i].ExDates, *ev.RecurrenceID)
 		default:
 			overrides = append(overrides, ev)
@@ -299,23 +443,9 @@ func splitEvents(ctx context.Context, mappingID string, events []ics.Event) (mas
 	return masters, overrides
 }
 
-// deleteEvents deletes events from calendar calID. An exception whose
-// master is deleted too goes with it and is not deleted on its own.
-func deleteEvents(ctx context.Context, gc *gcal.Client, calID string, events []gcal.Event) error {
-	ids := lo.SliceToMap(events, func(e gcal.Event) (string, bool) { return e.ID, true })
-	for _, e := range events {
-		if e.RecurringEventID != "" && ids[e.RecurringEventID] {
-			continue
-		}
-		if err := gc.Delete(ctx, calID, e.ID); err != nil {
-			return fmt.Errorf("delete %s: %w", e.ICalUID, err)
-		}
-	}
-	return nil
-}
-
-// calendar makes a Calendar client acting as user email.
-func (s *Syncer) calendar(ctx context.Context, email string) (*gcal.Client, error) {
+// Calendar makes a Calendar client acting as user email. A refresh token
+// Google no longer accepts gives ErrAccessRevoked.
+func (s *Syncer) Calendar(ctx context.Context, email string) (*gcal.Client, error) {
 	u, err := s.Store.User(ctx, email)
 	if err != nil {
 		return nil, fmt.Errorf("load user: %w", err)
@@ -325,7 +455,7 @@ func (s *Syncer) calendar(ctx context.Context, email string) (*gcal.Client, erro
 	// refresh now, so a revoked token is told apart from API errors
 	if _, err = ts.Token(); err != nil {
 		if rerr, ok := errors.AsType[*oauth2.RetrieveError](err); ok && rerr.ErrorCode == "invalid_grant" {
-			return nil, errAccessRevoked
+			return nil, ErrAccessRevoked
 		}
 		return nil, fmt.Errorf("refresh access token: %w", err)
 	}

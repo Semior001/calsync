@@ -44,7 +44,8 @@ type Mapping struct {
 	LastModified string
 	ContentHash  string
 	LastSync     time.Time // zero when never synced
-	LastError    string
+	LastError    string    // failure of the last sync, empty after a successful one
+	Note         string    // non-fatal note of the last applied feed, kept while it is unchanged
 	CreatedAt    time.Time
 }
 
@@ -54,7 +55,7 @@ type SyncState struct {
 	LastModified string
 	ContentHash  string
 	LastSync     time.Time
-	Note         string // non-fatal note shown to the user, stored as the last error
+	Note         string // non-fatal note shown to the user
 }
 
 // Store is a SQLite-backed store.
@@ -184,8 +185,7 @@ func (s *Store) CreateMapping(ctx context.Context, m Mapping) (Mapping, error) {
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		m.ID, m.UserEmail, string(m.ICSURL), m.CalendarID, m.CalendarName, m.CreatedAt)
 
-	var serr *sqlite.Error
-	if errors.As(err, &serr) && serr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+	if serr, ok := errors.AsType[*sqlite.Error](err); ok && serr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
 		return Mapping{}, fmt.Errorf("insert mapping: %w", ErrCalendarTaken)
 	}
 	if err != nil {
@@ -195,7 +195,7 @@ func (s *Store) CreateMapping(ctx context.Context, m Mapping) (Mapping, error) {
 }
 
 const mappingColumns = `id, user_email, ics_url, calendar_id, calendar_name, etag,
-	last_modified, content_hash, last_sync, last_error, created_at`
+	last_modified, content_hash, last_sync, last_error, note, created_at`
 
 // Mapping returns the mapping by ID; a missing mapping wraps sql.ErrNoRows.
 func (s *Store) Mapping(ctx context.Context, id string) (Mapping, error) {
@@ -254,7 +254,7 @@ func scanMapping(row interface{ Scan(dest ...any) error }) (Mapping, error) {
 		lastSync sql.NullTime
 	)
 	err := row.Scan(&m.ID, &m.UserEmail, &icsURL, &m.CalendarID, &m.CalendarName, &m.ETag,
-		&m.LastModified, &m.ContentHash, &lastSync, &m.LastError, &m.CreatedAt)
+		&m.LastModified, &m.ContentHash, &lastSync, &m.LastError, &m.Note, &m.CreatedAt)
 	if err != nil {
 		return Mapping{}, err
 	}
@@ -271,11 +271,11 @@ func (s *Store) DeleteMapping(ctx context.Context, id string) error {
 	return nil
 }
 
-// RecordSync stores the outcome of a successful sync; the note replaces
-// the last error.
+// RecordSync stores the outcome of a successful sync and its note, and
+// clears the last error.
 func (s *Store) RecordSync(ctx context.Context, id string, st SyncState) error {
 	err := s.exec(ctx, `UPDATE mappings SET etag = ?, last_modified = ?, content_hash = ?,
-		last_sync = ?, last_error = ? WHERE id = ?`,
+		last_sync = ?, note = ?, last_error = '' WHERE id = ?`,
 		st.ETag, st.LastModified, st.ContentHash, st.LastSync.UTC(), st.Note, id)
 	if err != nil {
 		return fmt.Errorf("record sync %s: %w", id, err)
@@ -283,8 +283,8 @@ func (s *Store) RecordSync(ctx context.Context, id string, st SyncState) error {
 	return nil
 }
 
-// RecordError stores a failed sync, keeping the previous sync state so the
-// next run retries.
+// RecordError stores a failed sync, keeping the previous sync state, so the
+// next run retries, and its note.
 func (s *Store) RecordError(ctx context.Context, id, msg string) error {
 	if err := s.exec(ctx, `UPDATE mappings SET last_error = ? WHERE id = ?`, msg, id); err != nil {
 		return fmt.Errorf("record error %s: %w", id, err)
