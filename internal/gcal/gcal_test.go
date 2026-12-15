@@ -34,9 +34,9 @@ func TestClient_Calendars(t *testing.T) {
 		cals, err := newTestClient(t, srv).Calendars(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, []Calendar{
-			{ID: "me@example.com", Name: "Me", Primary: true, TimeZone: "Europe/Berlin"},
-			{ID: "shared", Name: "Shared", TimeZone: "UTC"},
-			{ID: "work", Name: "Work", TimeZone: "Asia/Almaty"},
+			{ID: "me@example.com", Name: "Me", Primary: true, TimeZone: "Europe/Berlin", AccessRole: "owner"},
+			{ID: "shared", Name: "Shared", TimeZone: "UTC", AccessRole: "writer"},
+			{ID: "work", Name: "Work", TimeZone: "Asia/Almaty", AccessRole: "owner"},
 		}, cals)
 		assert.Len(t, srv.Calls(), 2, "three writable calendars with page size 2 take two pages")
 	})
@@ -91,6 +91,7 @@ func TestClient_CreateCalendar(t *testing.T) {
 		assert.Equal(t, "Team feed", cal.Name)
 		assert.Equal(t, "Asia/Almaty", cal.TimeZone, "time zone sent on insert")
 		assert.False(t, cal.Primary)
+		assert.Equal(t, "owner", cal.AccessRole)
 
 		cals, err := c.Calendars(t.Context())
 		require.NoError(t, err)

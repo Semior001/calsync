@@ -35,10 +35,11 @@ type Client struct {
 
 // Calendar is a calendar the user can write to.
 type Calendar struct {
-	ID       string
-	Name     string
-	Primary  bool
-	TimeZone string
+	ID         string
+	Name       string
+	Primary    bool
+	TimeZone   string
+	AccessRole string // "owner" or "writer"
 }
 
 // Event is an event already in a calendar.
@@ -77,7 +78,7 @@ func (c *Client) Calendars(ctx context.Context) ([]Calendar, error) {
 		res = nil
 		return c.svc.CalendarList.List().MinAccessRole("writer").Pages(ctx, func(page *calendar.CalendarList) error {
 			res = append(res, lo.Map(page.Items, func(e *calendar.CalendarListEntry, _ int) Calendar {
-				return Calendar{ID: e.Id, Name: e.Summary, Primary: e.Primary, TimeZone: e.TimeZone}
+				return Calendar{ID: e.Id, Name: e.Summary, Primary: e.Primary, TimeZone: e.TimeZone, AccessRole: e.AccessRole}
 			})...)
 			return nil
 		})
@@ -112,7 +113,8 @@ func (c *Client) CreateCalendar(ctx context.Context, name, tz string) (Calendar,
 	if err != nil {
 		return Calendar{}, fmt.Errorf("insert calendar: %w", err)
 	}
-	return Calendar{ID: cal.Id, Name: cal.Summary, TimeZone: cal.TimeZone}, nil
+	// the creator owns a new calendar; the insert response has no access role
+	return Calendar{ID: cal.Id, Name: cal.Summary, TimeZone: cal.TimeZone, AccessRole: "owner"}, nil
 }
 
 // DeleteCalendar deletes the secondary calendar calID with its events.

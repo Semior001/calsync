@@ -4,6 +4,7 @@ package cmd
 import (
 	"context"
 	"strconv"
+	"time"
 )
 
 // ErrCode is an error carrying the process exit code; main exits with it.
@@ -14,6 +15,12 @@ func (e ErrCode) Error() string { return "exit code " + strconv.Itoa(int(e)) }
 
 // ExitUsage is the exit code for invalid command line usage.
 const ExitUsage ErrCode = 2
+
+// Limits of one ICS feed fetch, shared by the commands that sync feeds.
+const (
+	MaxFeedSize  = 10 << 20 // 10 MiB
+	FetchTimeout = time.Minute
+)
 
 // Options are the options shared by every command.
 type Options struct {

@@ -23,9 +23,7 @@ import (
 )
 
 const (
-	minSecretLen = 32       // bytes of SESSION_SECRET, as `openssl rand -hex 16` gives
-	maxFeedSize  = 10 << 20 // 10 MiB
-	fetchTimeout = time.Minute
+	minSecretLen = 32 // bytes of SESSION_SECRET, as `openssl rand -hex 16` gives
 	userInfoURL  = "https://openidconnect.googleapis.com/v1/userinfo"
 )
 
@@ -87,7 +85,7 @@ func (c Command) Execute([]string) error {
 	syncer := mirror.NewSyncer(mirror.Config{
 		Store:    st,
 		OAuth:    oauth,
-		Fetcher:  &ics.Fetcher{Client: &http.Client{Timeout: fetchTimeout}, MaxSize: maxFeedSize},
+		Fetcher:  &ics.Fetcher{Client: &http.Client{Timeout: cmd.FetchTimeout}, MaxSize: cmd.MaxFeedSize},
 		Interval: c.SyncInterval,
 		Allowed:  allowed,
 	})
