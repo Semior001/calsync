@@ -30,7 +30,10 @@ linters:
         - performance
         - style
         - experimental
-    misspell: { locale: US }
+    misspell:
+      locale: US
+      # CANCELLED is the RFC 5545 and Calendar API status value
+      ignore-rules: [cancelled]
   exclusions:
     generated: lax
     rules:
