@@ -8,9 +8,15 @@ sync when behaviour, options or deployment change.
 
 - `main.go` - entrypoint; `run(ctx, args, opts, stdout, stderr)` is testable, exit
   codes travel as `cmd.ErrCode` (`cmd.ExitUsage = 2`).
-- `cmd/cmd.go` - shared options (`LOG_LEVEL`) and `CommonOpts`.
+- `cmd/cmd.go` - shared options (`LOG_LEVEL`), `ConfigOpts` (`CONFIG`, for `login` and `sync`), `CommonOpts` (incl. `Stdout`),
+  and the feed fetch limits `MaxFeedSize` / `FetchTimeout` used by `serve`
+  and `sync`.
 - `cmd/serve` - `calsync serve`: validates options, wires store, syncer and
   HTTP server, runs them under one errgroup.
+- `cmd/login` - `calsync login`: loopback sign-in, saves the refresh token
+  to the token file.
+- `cmd/syncfeeds` - `calsync sync` (named to avoid shadowing `sync`): loads
+  config and token, takes `<token file>.lock`, runs `mirror.Once`.
 - `internal/store` - SQLite (`modernc.org/sqlite`), embedded migrations in
   `migrations/*.sql`, version in `PRAGMA user_version`. A new migration is a
   new numbered file; never edit an applied one.
@@ -19,13 +25,20 @@ sync when behaviour, options or deployment change.
   `ics.Hash` is the feed hash over parsed events.
 - `internal/gcal` - Calendar API client: calendars, import, tagged listing,
   delete, rate-limit retry. Owns the tag key and the EXDATE /
-  `originalStartTime` rendering.
+  `originalStartTime` rendering. `Calendars` returns the access role, which
+  `mirror.Once` uses to match owned calendars; `sync` lists hidden ones too.
 - `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger`,
-  `SyncMapping`, `Delete`. Sync semantics live here, not in `rest`.
+  `SyncMapping`, `Delete`, and `Once`, the stateless CLI sync of a feed
+  list. Sync semantics live here, not in `rest`.
   `newCalendar` is the one place that builds a Calendar client;
   `Syncer.Calendar` loads the user and calls it.
 - `internal/rest` - web UI (Go templates, vendored htmx and Geist font in
   `web/`), Google sign-in, session and CSRF, mapping handlers.
+- `internal/config` - YAML config of the CLI (strict decoding, URL-free
+  errors), `OAuth()`, token file load and save (0600, temp file plus
+  rename).
+- `internal/desktopauth` - installed-app OAuth: loopback listener on
+  `127.0.0.1`, state, PKCE, refresh token. Needs a "Desktop app" client.
 - `internal/redact` - `redact.Secret` for every secret and every ICS URL.
 - `internal/allowlist` - `allowlist.Emails`, the `ALLOWED_EMAILS` match shared
   by sign-in and sync.
