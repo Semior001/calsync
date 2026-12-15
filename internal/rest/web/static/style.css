@@ -11,5 +11,5 @@ form label { display: block; margin: 0.5rem 0; }
 form input[type=url], form input[type=text], form select { width: 100%; max-width: 30rem; }
 .button, button { padding: 0.3rem 0.8rem; }
 .htmx-indicator { display: none; color: #555; }
-.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline; }
+.htmx-request.htmx-indicator { display: inline; }
 footer { margin-top: 2rem; color: #888; font-size: 0.8rem; }

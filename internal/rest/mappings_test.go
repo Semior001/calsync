@@ -451,3 +451,12 @@ func TestServer_Static(t *testing.T) {
 		})
 	}
 }
+
+func TestServer_StaticIndicatorScope(t *testing.T) {
+	e := newEnv(t, "https://calsync.example.com")
+	resp := e.do(t, httptest.NewRequest(http.MethodGet, "/static/style.css", http.NoBody))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	// a descendant selector lights the indicator on every request of an
+	// ancestor, such as a pending row polling its state
+	assert.NotRegexp(t, `\.htmx-request\s+\.htmx-indicator`, body(t, resp))
+}
