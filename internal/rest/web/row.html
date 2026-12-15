@@ -1,21 +1,26 @@
 {{define "row" -}}
-<tr id="mapping-{{.ID}}"{{if .Pending}} hx-get="/mappings/{{.ID}}" hx-trigger="every 2s" hx-swap="outerHTML"{{end}}>
-<td>{{.Host}}</td>
+{{- $state := "is-ok"}}
+{{- if .Error}}{{$state = "is-error"}}
+{{- else if .Busy}}{{$state = "is-busy"}}
+{{- else if .Pending}}{{$state = "is-syncing"}}
+{{- else if .LastError}}{{$state = "is-error"}}
+{{- else if .Note}}{{$state = "is-note"}}{{end -}}
+<tr id="mapping-{{.ID}}" class="{{$state}}"{{if .Pending}} hx-get="/mappings/{{.ID}}" hx-trigger="every 2s" hx-swap="outerHTML"{{end}}>
+<td class="feed">{{.Host}}</td>
+<td class="connector" aria-hidden="true"><svg width="64" height="16" viewBox="0 0 64 16" fill="none" stroke-width="2" stroke-linecap="round"><path class="line" d="M2 8h52"/><path d="M50 3l6 5-6 5"/><path class="cross" d="M27 4l8 8M35 4l-8 8"/></svg></td>
 <td>{{.CalendarName}}</td>
-<td>{{.LastSync}}</td>
-<td>
-{{- if .Error}}<span class="error">{{.Error}}</span>
-{{- else if .Busy}}<span class="error">busy, try again</span>
-{{- else if .Pending}}<span>syncing...</span>
-{{- else if .LastError}}<span class="error">{{.LastError}}</span>
-{{- else if .Note}}<span class="error">{{.Note}}</span>
-{{- else}}<span>ok</span>{{end -}}
+<td class="last-sync"{{with .LastSyncAt}} title="{{.}}"{{end}}>{{.LastSync}}</td>
+<td class="status">
+{{- if eq $state "is-error"}}{{or .Error .LastError}}
+{{- else if eq $state "is-busy"}}busy, try again
+{{- else if eq $state "is-syncing"}}<span class="spinner" aria-hidden="true"></span>Syncing...
+{{- else if eq $state "is-note"}}{{.Note}}
+{{- else}}Synced{{end -}}
 </td>
 <td class="actions">
-<button hx-post="/mappings/{{.ID}}/sync" hx-target="#mapping-{{.ID}}" hx-swap="outerHTML">Sync now</button>
-<button hx-delete="/mappings/{{.ID}}" hx-target="#mapping-{{.ID}}" hx-swap="outerHTML"
- hx-confirm="Delete this feed and the events it imported?" hx-indicator="#deleting-{{.ID}}">Delete</button>
-<span id="deleting-{{.ID}}" class="htmx-indicator">deleting...</span>
+<button hx-post="/mappings/{{.ID}}/sync" hx-target="#mapping-{{.ID}}" hx-swap="outerHTML" hx-sync="closest tr:replace" hx-disabled-elt="#mapping-{{.ID}} button"><span class="spinner" aria-hidden="true"></span>Sync now</button>
+<button class="icon" aria-label="Delete feed" hx-delete="/mappings/{{.ID}}" hx-target="#mapping-{{.ID}}" hx-swap="outerHTML"
+ hx-confirm="Delete this feed and the events it imported?" hx-sync="closest tr:replace" hx-disabled-elt="#mapping-{{.ID}} button"><span class="spinner" aria-hidden="true"></span><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 5h12M7 5V3h4v2M5 5l1 10h6l1-10M8 8v4M10 8v4"/></svg></button>
 </td>
 </tr>
 {{- end}}

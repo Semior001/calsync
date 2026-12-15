@@ -1,14 +1,27 @@
 {{define "index" -}}
-<section>
+<section class="feeds">
+<div class="feeds-head">
+<div>
+<h1>Your feeds</h1>
+<p class="lead">Each feed is copied into its own Google calendar and kept in sync.</p>
+</div>
+<button class="primary" hx-get="/mappings/new" hx-target="#new-mapping" hx-disabled-elt="this"><span class="spinner" aria-hidden="true"></span>Add feed</button>
+</div>
+<div id="new-mapping"></div>
+<div class="list">
 <table>
 <thead>
-<tr><th>Feed</th><th>Calendar</th><th>Last sync</th><th>Status</th><th></th></tr>
+<tr><th>Feed</th><th class="connector"><span class="visually-hidden">Sync state</span></th><th>Calendar</th><th>Last sync</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr>
 </thead>
 <tbody id="mappings">
 {{range .Rows}}{{template "row" .}}{{end}}
 </tbody>
 </table>
-<p><button hx-get="/mappings/new" hx-target="#new-mapping">Add feed</button></p>
-<div id="new-mapping"></div>
+</div>
+<div class="empty">
+<svg width="96" height="40" viewBox="0 0 96 40" fill="none" stroke-width="2" aria-hidden="true"><rect x="2" y="8" width="24" height="24" rx="4"/><path d="M32 20h28" stroke-dasharray="4 4"/><path d="M58 15l6 5-6 5"/><rect x="70" y="8" width="24" height="24" rx="4"/><path d="M70 15h24"/></svg>
+<h2>No feeds yet</h2>
+<p>Add an ICS feed to copy its events into a Google calendar.</p>
+</div>
 </section>
 {{- end}}

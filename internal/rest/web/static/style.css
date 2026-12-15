@@ -1,15 +1,288 @@
-body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 0 auto; padding: 1rem; color: #222; }
-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #ddd; }
-header h1 { font-size: 1.4rem; }
-.logout span { margin-right: 0.5rem; color: #555; }
-table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
-th, td { text-align: left; padding: 0.4rem; border-bottom: 1px solid #eee; vertical-align: top; }
-.actions { white-space: nowrap; }
-.error { color: #b00020; }
-.hint { color: #555; font-size: 0.9rem; }
-form label { display: block; margin: 0.5rem 0; }
-form input[type=url], form input[type=text], form select { width: 100%; max-width: 30rem; }
-.button, button { padding: 0.3rem 0.8rem; }
-.htmx-indicator { display: none; color: #555; }
-.htmx-request.htmx-indicator { display: inline; }
-footer { margin-top: 2rem; color: #888; font-size: 0.8rem; }
+/* Geist is vendored (OFL, fonts/OFL.txt), so the UI makes no third-party requests. */
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --ground: #F4F6F8;
+  --surface: #FFFFFF;
+  --ink: #18202B;
+  --muted: #5A6472;
+  --line: #DCE1E7;
+  --field: #B8C0CB;
+  --accent: #2B59C3;
+  --accent-hover: #1E428F;
+  --on-accent: #FFFFFF;
+  --ok: #1F7A4A;
+  --error: #B3261E;
+  --error-tint: #FDF3F2;
+  --radius: 6px;
+  --radius-panel: 10px;
+  --control: 44px;
+  --control-row: 36px;
+  --width: 1040px;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+/* display rules below must not override the hidden attribute */
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: "Geist", system-ui, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+button, input, select { font: inherit; color: inherit; }
+
+a { color: var(--accent); }
+a:hover { color: var(--accent-hover); }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+h1, h2 { margin: 0; font-weight: 600; letter-spacing: -0.02em; }
+
+/* buttons: secondary by default, .primary for the main action, .icon for icon-only */
+button, .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: var(--control);
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+button:hover, .button:hover { background: var(--ground); color: var(--ink); }
+button.primary, .button.primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+button.primary:hover, .button.primary:hover { border-color: var(--accent-hover); background: var(--accent-hover); color: var(--on-accent); }
+button.icon { width: var(--control-row); height: var(--control-row); padding: 0; color: var(--muted); }
+/* :hover in the selector so a disabled button beats the .primary hover */
+button:disabled, button:disabled:hover { border-color: var(--line); background: var(--ground); color: var(--muted); cursor: default; }
+button svg { flex: none; }
+
+/* a spinner shows by default (row status); in a button it shows only while
+   that button's own request runs - never scope the request class to an
+   ancestor, or a polling row would light its buttons' spinners */
+.spinner {
+  display: inline-block;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  vertical-align: -2px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+button .spinner { display: none; margin-right: 0; }
+button.htmx-request .spinner { display: inline-block; }
+/* the icon button is too narrow for both: the spinner covers the icon with
+   a disc of the disabled background, so a button disabled by a request of
+   another button keeps its icon */
+button.icon { position: relative; }
+button.icon .spinner { position: absolute; inset: 0; margin: auto; background: var(--ground); box-shadow: 0 0 0 4px var(--ground); }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation: none; }
+}
+
+input[type=url], input[type=text], select {
+  width: 100%;
+  height: var(--control);
+  padding: 0 12px;
+  border: 1px solid var(--field);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-weight: 400;
+}
+/* browser default placeholders fall below 4.5:1 on white */
+::placeholder { color: var(--muted); opacity: 1; }
+
+/* page shell */
+.site-header { background: var(--surface); border-bottom: 1px solid var(--line); }
+.site-header .inner {
+  max-width: var(--width);
+  margin: 0 auto;
+  padding: 14px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.wordmark svg { stroke: var(--accent); }
+.wordmark .front { fill: var(--surface); }
+.wordmark { display: flex; align-items: center; gap: 10px; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); }
+.logout { display: flex; align-items: center; gap: 12px; margin: 0; }
+.logout span { font-size: 14px; color: var(--muted); }
+.logout button { height: var(--control-row); padding: 0 14px; }
+
+main {
+  flex: 1;
+  width: 100%;
+  max-width: var(--width);
+  margin: 0 auto;
+  padding: 40px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.site-footer {
+  width: 100%;
+  max-width: var(--width);
+  margin: 0 auto;
+  padding: 16px 24px 32px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* feeds list */
+.feeds { display: flex; flex-direction: column; gap: 20px; }
+.feeds-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.feeds-head h1 { font-size: 28px; }
+.lead { margin: 4px 0 0; color: var(--muted); }
+
+.list { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-panel); overflow: hidden; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+tbody tr:last-child td { border-bottom: 0; }
+th { font-size: 13px; font-weight: 500; color: var(--muted); background: var(--ground); }
+.feed { font-weight: 500; overflow-wrap: anywhere; }
+.last-sync { color: var(--muted); white-space: nowrap; }
+.last-sync[title] { cursor: help; }
+.actions { white-space: nowrap; text-align: right; }
+.actions button { height: var(--control-row); padding: 0 12px; }
+.actions button.icon { padding: 0; }
+
+/* the connector shows the sync state: solid green synced, moving dashes
+   syncing, broken red error */
+.connector { width: 96px; padding-left: 0; padding-right: 0; }
+.connector svg { display: block; margin: 0 auto; stroke: var(--ok); }
+.connector .cross { display: none; }
+.is-busy .connector svg { stroke: var(--muted); }
+.is-syncing .connector svg { stroke: var(--accent); }
+.is-syncing .connector .line { stroke-dasharray: 6 4; animation: connector-flow 0.8s linear infinite; }
+.is-error .connector svg { stroke: var(--error); }
+.is-error .connector .line { stroke-dasharray: 20 12 20; }
+.is-error .connector .cross { display: inline; }
+@keyframes connector-flow { to { stroke-dashoffset: -10; } }
+@media (prefers-reduced-motion: reduce) {
+  .is-syncing .connector .line { animation: none; }
+}
+
+.status { font-size: 14px; color: var(--ok); }
+.is-busy .status { color: var(--muted); }
+.is-syncing .status { color: var(--accent); }
+.is-error .status, .is-note .status { color: var(--error); }
+tr.is-error td { background: var(--error-tint); }
+
+/* the empty state shows instead of the table while there is no row; the
+   table stays in the DOM so the out-of-band append still finds #mappings */
+.empty {
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 48px 24px;
+  text-align: center;
+  background: var(--surface);
+  border: 1px dashed var(--field);
+  border-radius: var(--radius-panel);
+}
+.empty svg { stroke: var(--muted); }
+.empty h2 { font-size: 18px; }
+.empty p { margin: 0; color: var(--muted); }
+.feeds:not(:has(#mappings tr)) .list { display: none; }
+.feeds:not(:has(#mappings tr)) .empty { display: flex; }
+/* the form has its own Add feed button; a second request would drop its input */
+.feeds:has(#new-mapping form) .feeds-head button { display: none; }
+
+@media (max-width: 759px) {
+  thead { display: none; }
+  table, tbody, tr, td { display: block; }
+  tbody tr { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  tbody tr:last-child { border-bottom: 0; }
+  td { padding: 2px 0; border-bottom: 0; }
+  tr.is-error { background: var(--error-tint); }
+  .connector { display: none; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 8px; text-align: left; }
+}
+
+/* add-feed form */
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-panel); padding: 24px; }
+.add-feed { display: flex; flex-direction: column; gap: 16px; }
+.add-feed h2 { font-size: 18px; }
+.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.fields .field-url { grid-column: 1 / -1; }
+.fields label { display: flex; flex-direction: column; gap: 6px; font-size: 14px; font-weight: 500; }
+.hint { margin: 0; color: var(--muted); font-size: 14px; }
+.form-error {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--error);
+  border-radius: var(--radius);
+  background: var(--error-tint);
+  color: var(--error);
+  font-size: 14px;
+}
+.form-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 759px) {
+  .fields { grid-template-columns: 1fr; }
+}
+
+/* sign-in page */
+.login { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 48px; flex-wrap: wrap; }
+.login-card { display: flex; flex-direction: column; align-items: flex-start; gap: 16px; max-width: 480px; }
+.login-card h1 { font-size: 32px; line-height: 1.2; }
+.login-card .lead { margin: 0; }
+.wordmark-large { font-size: 24px; }
+.legal { margin: 0; font-size: 13px; color: var(--muted); }
+.login-sketch { flex: none; max-width: 100%; height: auto; }
+.login-sketch .sheet { fill: var(--surface); stroke: var(--line); }
+.login-sketch .rule { stroke: var(--line); }
+.login-sketch .text-lines { stroke: var(--field); }
+.login-sketch text { fill: var(--muted); stroke: none; }
+.login-sketch .arrow { stroke: var(--ok); }
+.login-sketch .event { fill: var(--accent); stroke: none; opacity: 0.18; }
+@media (max-width: 759px) {
+  .login-sketch { display: none; }
+}
+
+/* sign-in message page */
+main.message { justify-content: center; align-items: center; }
+.message-card { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 440px; text-align: center; }
+.message-card svg { stroke: var(--error); }
+.message-card h1 { font-size: 22px; }
+.message-card p { margin: 0; color: var(--muted); }
+.message-card .button { margin-top: 8px; }

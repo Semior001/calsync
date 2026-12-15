@@ -9,20 +9,29 @@
 <script src="/static/htmx.min.js"></script>
 </head>
 <body{{if .CSRF}} hx-headers='{"X-CSRF-Token": "{{.CSRF}}"}'{{end}}>
-<header>
-<h1>calsync</h1>
 {{- if .User}}
+<header class="site-header">
+<div class="inner">
+<span class="wordmark">{{template "wordmark" 28}}calsync</span>
 <form class="logout" method="post" action="/auth/logout">
 <span>{{.User}}</span>
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button type="submit">Sign out</button>
 </form>
-{{- end}}
+</div>
 </header>
+{{- end}}
 <main>
 {{if .User}}{{template "index" .}}{{else}}{{template "login" .}}{{end}}
 </main>
-<footer>calsync {{.Version}}</footer>
+<footer class="site-footer">
+<span>calsync {{.Version}}</span>
+<a href="https://github.com/Semior001/calsync/blob/main/docs/privacy-policy.md">Privacy</a>
+<a href="https://github.com/Semior001/calsync/blob/main/docs/terms.md">Terms</a>
+</footer>
 </body>
 </html>
 {{end}}
+{{define "wordmark" -}}
+<svg width="{{.}}" height="{{.}}" viewBox="0 0 28 28" fill="none" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="12" height="12" rx="2"/><rect x="13" y="11" width="12" height="12" rx="2" class="front"/><path d="M17 17h4"/></svg>
+{{- end}}

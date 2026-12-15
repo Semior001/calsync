@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"embed"
 	"errors"
+	"fmt"
 	"html/template"
 	"log/slog"
 	"net/http"
@@ -40,10 +41,12 @@ type page struct {
 
 // row is the data of one mapping row.
 type row struct {
-	ID, Host, CalendarName, LastSync, LastError, Note string
-	Pending                                           bool
-	Busy                                              bool   // the sync queue was full
-	Error                                             string // failure of the last action on the row
+	ID, Host, CalendarName, LastError, Note string
+	LastSync                                string // relative time, "never" when never synced
+	LastSyncAt                              string // exact UTC time, empty when never synced
+	Pending                                 bool
+	Busy                                    bool   // the sync queue was full
+	Error                                   string // failure of the last action on the row
 }
 
 // form is the data of the add-mapping form.
@@ -279,9 +282,29 @@ func (s *Server) row(m store.Mapping) row {
 		rw.Host = u.Hostname()
 	}
 	if !m.LastSync.IsZero() {
-		rw.LastSync = m.LastSync.UTC().Format(time.DateTime + " UTC")
+		rw.LastSync = ago(m.LastSync, time.Now())
+		rw.LastSyncAt = m.LastSync.UTC().Format(time.DateTime + " UTC")
 	}
 	return rw
+}
+
+// ago tells how long before now t was, in the coarsest unit that fits;
+// a t after now is "just now".
+func ago(t, now time.Time) string {
+	const day = 24 * time.Hour
+	d := now.Sub(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", d/time.Minute)
+	case d < day:
+		return fmt.Sprintf("%d h ago", d/time.Hour)
+	case d < 2*day:
+		return "1 day ago"
+	default:
+		return fmt.Sprintf("%d days ago", d/day)
+	}
 }
 
 // triggeredRow triggers a sync of m and makes its row, pending or busy.

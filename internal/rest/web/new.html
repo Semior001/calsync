@@ -1,9 +1,11 @@
 {{define "new" -}}
-<form hx-post="/mappings" hx-target="#new-mapping">
+<form class="panel add-feed" hx-post="/mappings" hx-target="#new-mapping" hx-indicator="find button[type=submit]" hx-disabled-elt="find button[type=submit], find button[type=button]">
+<h2>Add a feed</h2>
 {{- if .Error}}
-<p class="error">{{.Error}}</p>
+<p class="form-error" role="alert">{{.Error}}</p>
 {{- end}}
-<label>Feed URL <input type="url" name="url" value="{{.URL}}" placeholder="https://example.com/calendar.ics" required></label>
+<div class="fields">
+<label class="field-url">Feed URL <input type="url" name="url" value="{{.URL}}" placeholder="https://example.com/calendar.ics" required></label>
 <label>Calendar
 <select name="calendar" hx-on:change="this.form.elements.calendar_name.parentElement.hidden = this.value !== 'new'">
 <option value="new"{{if eq .Calendar "new"}} selected{{end}}>New calendar...</option>
@@ -13,7 +15,11 @@
 </select>
 </label>
 <label{{if ne .Calendar "new"}} hidden{{end}}>New calendar name <input type="text" name="calendar_name" value="{{.Name}}"></label>
+</div>
 <p class="hint">Use a dedicated calendar for each feed: calsync deletes events it imported when they leave the feed.</p>
-<button type="submit">Add</button>
+<div class="form-actions">
+<button type="submit" class="primary"><span class="spinner" aria-hidden="true"></span>Add feed</button>
+<button type="button" hx-on:click="document.getElementById('new-mapping').replaceChildren()">Cancel</button>
+</div>
 </form>
 {{- end}}

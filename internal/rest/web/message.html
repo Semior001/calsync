@@ -1,11 +1,21 @@
 {{define "message" -}}
 <!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>calsync</title></head>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>calsync</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
 <body>
+<main class="message">
+<div class="panel message-card">
+<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 7v6M12 16.5v.5"/></svg>
 <h1>{{.Title}}</h1>
 <p>{{.Text}}</p>
-<p><a href="/auth/login">Sign in again</a></p>
+<a class="button primary" href="/auth/login">Sign in again</a>
+</div>
+</main>
 </body>
 </html>
 {{end}}

@@ -1,6 +1,23 @@
 {{define "login" -}}
 <section class="login">
-<p>Copy ICS feeds into your Google calendars.</p>
-<p><a class="button" href="/auth/login">Sign in with Google</a></p>
+<div class="login-card">
+<span class="wordmark wordmark-large">{{template "wordmark" 40}}calsync</span>
+<h1>Copy ICS feeds into your Google calendars.</h1>
+<p class="lead">Add a feed URL once. calsync keeps a native copy of its events in a calendar of yours.</p>
+<a class="button primary" href="/auth/login">Sign in with Google</a>
+<p class="legal">By signing in you accept the <a href="https://github.com/Semior001/calsync/blob/main/docs/terms.md">Terms</a> and the <a href="https://github.com/Semior001/calsync/blob/main/docs/privacy-policy.md">Privacy policy</a>.</p>
+</div>
+<svg class="login-sketch" width="320" height="200" viewBox="0 0 320 200" fill="none" stroke-width="2" aria-hidden="true">
+<rect x="12" y="40" width="104" height="120" rx="10" class="sheet"/>
+<path d="M32 72h64M32 96h48M32 120h56" class="text-lines"/>
+<text x="32" y="60" font-size="12" font-family="inherit">.ics</text>
+<path d="M124 100h60" class="arrow"/>
+<path d="M178 94l8 6-8 6" class="arrow"/>
+<rect x="196" y="40" width="112" height="120" rx="10" class="sheet"/>
+<path d="M196 64h112" class="rule"/>
+<rect x="212" y="78" width="36" height="18" rx="3" class="event"/>
+<rect x="256" y="104" width="36" height="18" rx="3" class="event"/>
+<rect x="212" y="130" width="36" height="18" rx="3" class="event"/>
+</svg>
 </section>
 {{- end}}
