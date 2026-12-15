@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/arran4/golang-ical v0.3.5
+	github.com/gofrs/flock v0.13.1
 	github.com/jessevdk/go-flags v1.6.1
 	github.com/samber/lo v1.53.0
 	github.com/stretchr/testify v1.12.1

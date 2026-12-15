@@ -130,6 +130,7 @@ func TestRun_Errors(t *testing.T) {
 		{name: "serve without session secret", args: without("--session-secret"), flagsErr: flags.ErrRequired},
 		{name: "serve without allowed emails", args: without("--allowed-emails"), flagsErr: flags.ErrRequired},
 		{name: "login without config", args: []string{"login"}, flagsErr: flags.ErrRequired},
+		{name: "sync without config", args: []string{"sync"}, flagsErr: flags.ErrRequired},
 	}
 
 	for _, tt := range tests {
@@ -180,8 +181,10 @@ func TestRun_Help(t *testing.T) {
 	}{
 		{name: "top level", args: []string{"--help"}, want: "serve"},
 		{name: "serve", args: []string{"serve", "--help"}, want: "--allowed-emails"},
-		{name: "login listed", args: []string{"--help"}, want: "login"},
+		{name: "login listed", args: []string{"--help"}, want: "  login  sign in"},
 		{name: "login", args: []string{"login", "--help"}, want: "--config"},
+		{name: "sync listed", args: []string{"--help"}, want: "  sync   copy the ICS feeds"},
+		{name: "sync", args: []string{"sync", "--help"}, want: "--config"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

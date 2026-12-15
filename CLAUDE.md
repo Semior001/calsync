@@ -38,6 +38,8 @@ sync when behaviour, options or deployment change.
   second path that touches a mapping's events outside it. The CLI path is
   `mirror.Once`: its tags are `cli-<feed id>`, a namespace no `serve`
   mapping ID can enter, so it never touches a mapping's events.
+  `cmd/syncfeeds` runs `Once` under the per-device lock
+  `<token file>.lock`; do not run `Once` outside it.
 - Only events tagged with the mapping's ID are deleted. A change to listing
   or deleting must keep that scope and the UID guard (`docs/design.md`,
   "Collision guards").
@@ -71,7 +73,9 @@ sync when behaviour, options or deployment change.
 - Calendar API: `internal/gcal/gcaltest` is an in-memory fake over
   `httptest.Server`. Point a client at it with `Options()`; inject errors
   with `Fail` or `Inject` (status, reason, query match, count). `gcal`, `mirror` and `rest` tests use it; there are no mocks
-  of our own types. The fake encodes assumptions about Google listed in
+  of our own types. `cmd` tests reach it through `gcaltest.Rewrite`, a
+  transport that routes Google's real hosts to test servers, put into the
+  ctx under `oauth2.HTTPClient`. The fake encodes assumptions about Google listed in
   `docs/design.md`; change both together.
 - ICS parsing: fixtures in `internal/ics/testdata/*.ics`, one per case
   (recurrence, overrides, cancelled, all-day, time zones, Windows TZIDs).
