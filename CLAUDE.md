@@ -35,7 +35,9 @@ sync when behaviour, options or deployment change.
 - ICS URLs and tokens are `redact.Secret`. Never put a URL in an error or a
   log line; `ics.Fetch` rewraps `net/http` errors for this reason.
 - Every sync or delete of a mapping runs under `Syncer.mu`. Do not add a
-  second path that touches a mapping's events outside it.
+  second path that touches a mapping's events outside it. The CLI path is
+  `mirror.Once`: its tags are `cli-<feed id>`, a namespace no `serve`
+  mapping ID can enter, so it never touches a mapping's events.
 - Only events tagged with the mapping's ID are deleted. A change to listing
   or deleting must keep that scope and the UID guard (`docs/design.md`,
   "Collision guards").

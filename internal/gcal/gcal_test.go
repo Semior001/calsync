@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/calendar/v3"
@@ -31,7 +32,7 @@ func TestClient_Calendars(t *testing.T) {
 		srv.AddCalendar(calendar.CalendarListEntry{Id: "shared", Summary: "Shared", AccessRole: "writer", TimeZone: "UTC"})
 		srv.AddCalendar(calendar.CalendarListEntry{Id: "work", Summary: "Work", AccessRole: "owner", TimeZone: "Asia/Almaty"})
 
-		cals, err := newTestClient(t, srv).Calendars(t.Context())
+		cals, err := newTestClient(t, srv).Calendars(t.Context(), true)
 		require.NoError(t, err)
 		assert.Equal(t, []Calendar{
 			{ID: "me@example.com", Name: "Me", Primary: true, TimeZone: "Europe/Berlin", AccessRole: "owner"},
@@ -41,11 +42,26 @@ func TestClient_Calendars(t *testing.T) {
 		assert.Len(t, srv.Calls(), 2, "three writable calendars with page size 2 take two pages")
 	})
 
+	t.Run("hidden calendars only when asked", func(t *testing.T) {
+		srv := gcaltest.NewServer(t, 0)
+		srv.AddCalendar(calendar.CalendarListEntry{Id: "shown", Summary: "Shown", AccessRole: "owner"})
+		srv.AddCalendar(calendar.CalendarListEntry{Id: "hidden", Summary: "Hidden", AccessRole: "owner", Hidden: true})
+		c := newTestClient(t, srv)
+
+		cals, err := c.Calendars(t.Context(), false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"shown"}, lo.Map(cals, func(c Calendar, _ int) string { return c.ID }))
+
+		cals, err = c.Calendars(t.Context(), true)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"shown", "hidden"}, lo.Map(cals, func(c Calendar, _ int) string { return c.ID }))
+	})
+
 	t.Run("api error is wrapped", func(t *testing.T) {
 		srv := gcaltest.NewServer(t, 0)
 		srv.Fail(http.MethodGet, "/calendar/v3/users/me/calendarList", http.StatusInternalServerError)
 
-		_, err := newTestClient(t, srv).Calendars(t.Context())
+		_, err := newTestClient(t, srv).Calendars(t.Context(), true)
 		require.ErrorContains(t, err, "list calendars: ")
 		var gerr *googleapi.Error
 		require.ErrorAs(t, err, &gerr)
@@ -93,7 +109,7 @@ func TestClient_CreateCalendar(t *testing.T) {
 		assert.False(t, cal.Primary)
 		assert.Equal(t, "owner", cal.AccessRole)
 
-		cals, err := c.Calendars(t.Context())
+		cals, err := c.Calendars(t.Context(), true)
 		require.NoError(t, err)
 		assert.Equal(t, []Calendar{cal}, cals)
 	})

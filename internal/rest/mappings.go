@@ -253,7 +253,8 @@ func (s *Server) ownMapping(w http.ResponseWriter, r *http.Request, sess session
 // form fills f with the user's writable calendars, marking those already
 // used by a mapping. A failure is shown as the form error.
 func (s *Server) form(ctx context.Context, gc *gcal.Client, f form) form {
-	cals, err := gc.Calendars(ctx)
+	// a calendar the user hid is not offered
+	cals, err := gc.Calendars(ctx, false)
 	if err != nil {
 		slog.WarnContext(ctx, "list calendars", "error", err)
 		f.Error = "Could not load your calendars, try again."

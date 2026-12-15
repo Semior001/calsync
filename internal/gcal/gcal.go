@@ -33,6 +33,9 @@ type Client struct {
 	svc *calendar.Service
 }
 
+// RoleOwner is the access role of a calendar the user owns.
+const RoleOwner = "owner"
+
 // Calendar is a calendar the user can write to.
 type Calendar struct {
 	ID         string
@@ -71,12 +74,13 @@ func NewClient(ctx context.Context, hc *http.Client, opts ...option.ClientOption
 	return &Client{svc: svc}, nil
 }
 
-// Calendars lists the calendars the user can write to.
-func (c *Client) Calendars(ctx context.Context) ([]Calendar, error) {
+// Calendars lists the calendars the user can write to. Calendars the user
+// hid from the calendar list are included only when showHidden is set.
+func (c *Client) Calendars(ctx context.Context, showHidden bool) ([]Calendar, error) {
 	var res []Calendar
 	err := retry(ctx, func() error {
 		res = nil
-		return c.svc.CalendarList.List().MinAccessRole("writer").Pages(ctx, func(page *calendar.CalendarList) error {
+		return c.svc.CalendarList.List().MinAccessRole("writer").ShowHidden(showHidden).Pages(ctx, func(page *calendar.CalendarList) error {
 			res = append(res, lo.Map(page.Items, func(e *calendar.CalendarListEntry, _ int) Calendar {
 				return Calendar{ID: e.Id, Name: e.Summary, Primary: e.Primary, TimeZone: e.TimeZone, AccessRole: e.AccessRole}
 			})...)
@@ -114,7 +118,7 @@ func (c *Client) CreateCalendar(ctx context.Context, name, tz string) (Calendar,
 		return Calendar{}, fmt.Errorf("insert calendar: %w", err)
 	}
 	// the creator owns a new calendar; the insert response has no access role
-	return Calendar{ID: cal.Id, Name: cal.Summary, TimeZone: cal.TimeZone, AccessRole: "owner"}, nil
+	return Calendar{ID: cal.Id, Name: cal.Summary, TimeZone: cal.TimeZone, AccessRole: RoleOwner}, nil
 }
 
 // DeleteCalendar deletes the secondary calendar calID with its events.
