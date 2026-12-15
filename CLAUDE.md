@@ -22,7 +22,8 @@ sync when behaviour, options or deployment change.
   `originalStartTime` rendering.
 - `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger`,
   `SyncMapping`, `Delete`. Sync semantics live here, not in `rest`.
-  `Syncer.Calendar` is the one place that builds a user's Calendar client.
+  `newCalendar` is the one place that builds a Calendar client;
+  `Syncer.Calendar` loads the user and calls it.
 - `internal/rest` - web UI (Go templates, vendored htmx and Geist font in
   `web/`), Google sign-in, session and CSRF, mapping handlers.
 - `internal/redact` - `redact.Secret` for every secret and every ICS URL.

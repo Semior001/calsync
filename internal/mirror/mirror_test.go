@@ -20,6 +20,7 @@ import (
 	"golang.org/x/oauth2"
 	"google.golang.org/api/calendar/v3"
 
+	"github.com/Semior001/calsync/internal/gcal"
 	"github.com/Semior001/calsync/internal/gcal/gcaltest"
 	"github.com/Semior001/calsync/internal/ics"
 	"github.com/Semior001/calsync/internal/redact"
@@ -1154,4 +1155,61 @@ func TestSyncer_Run(t *testing.T) {
 			t.Fatal("Run did not return after cancel")
 		}
 	})
+}
+
+func TestTarget_ListTagged(t *testing.T) {
+	newTarget := func(t *testing.T, e *env) target {
+		t.Helper()
+		gc, err := e.syncer.Calendar(t.Context(), email)
+		require.NoError(t, err)
+		return target{gc: gc, Target: gcal.Target{CalendarID: calID, TimeZone: "Europe/Berlin", MappingID: e.m.ID}}
+	}
+
+	t.Run("empty feed with tagged events", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		require.Len(t, e.events(), 1)
+
+		_, err := newTarget(t, e).listTagged(t.Context(), nil)
+		require.ErrorIs(t, err, errEmptyFeed)
+	})
+
+	t.Run("empty feed without tagged events", func(t *testing.T) {
+		e := newEnv(t)
+		tagged, err := newTarget(t, e).listTagged(t.Context(), nil)
+		require.NoError(t, err)
+		assert.Empty(t, tagged)
+	})
+
+	t.Run("events and tagged", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+
+		events, err := ics.Parse(strings.NewReader(vcal(single("a@test"), single("b@test"))))
+		require.NoError(t, err)
+		tagged, err := newTarget(t, e).listTagged(t.Context(), events)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"a@test"}, lo.Map(tagged, func(ev gcal.Event, _ int) string { return ev.ICalUID }))
+	})
+}
+
+func TestNotes(t *testing.T) {
+	tests := []struct {
+		name              string
+		skipped, rejected int
+		want              string
+	}{
+		{name: "none", want: ""},
+		{name: "skipped", skipped: 2, want: "2 events skipped: UID already in calendar"},
+		{name: "rejected", rejected: 1, want: "1 events skipped: rejected by Google"},
+		{name: "both", skipped: 2, rejected: 1,
+			want: "2 events skipped: UID already in calendar, 1 events skipped: rejected by Google"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, notes(tt.skipped, tt.rejected))
+		})
+	}
 }

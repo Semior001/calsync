@@ -21,6 +21,7 @@ import (
 	"github.com/Semior001/calsync/internal/allowlist"
 	"github.com/Semior001/calsync/internal/gcal"
 	"github.com/Semior001/calsync/internal/ics"
+	"github.com/Semior001/calsync/internal/redact"
 	"github.com/Semior001/calsync/internal/store"
 )
 
@@ -270,14 +271,10 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 		return unchanged, nil
 	}
 
-	tagged, err := gc.Tagged(ctx, m.CalendarID, m.ID)
+	t := target{gc: gc, Target: gcal.Target{CalendarID: m.CalendarID, TimeZone: tz, MappingID: m.ID}}
+	tagged, err := t.listTagged(ctx, events)
 	if err != nil {
-		return store.SyncState{}, fmt.Errorf("list tagged events: %w", err)
-	}
-
-	// a broken upstream returning an empty calendar must not wipe the copy
-	if len(events) == 0 && len(tagged) > 0 {
-		return store.SyncState{}, errEmptyFeed
+		return store.SyncState{}, err
 	}
 
 	// a half-applied feed must be applied again even if it comes back
@@ -287,21 +284,25 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 		return store.SyncState{}, fmt.Errorf("reset feed state: %w", err)
 	}
 
-	t := target{gc: gc, Target: gcal.Target{CalendarID: m.CalendarID, TimeZone: tz, MappingID: m.ID}}
 	skipped, rejected, err := t.apply(ctx, events, tagged)
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("apply events: %w", err)
 	}
 
-	notes := make([]string, 0, 2)
+	return store.SyncState{ETag: feed.ETag, LastModified: feed.LastModified, ContentHash: hash, LastSync: time.Now(),
+		Note: notes(skipped, rejected)}, nil
+}
+
+// notes describes the feed events a sync skipped; empty when none were.
+func notes(skipped, rejected int) string {
+	res := make([]string, 0, 2)
 	if skipped > 0 {
-		notes = append(notes, fmt.Sprintf("%d events skipped: UID already in calendar", skipped))
+		res = append(res, fmt.Sprintf("%d events skipped: UID already in calendar", skipped))
 	}
 	if rejected > 0 {
-		notes = append(notes, fmt.Sprintf("%d events skipped: rejected by Google", rejected))
+		res = append(res, fmt.Sprintf("%d events skipped: rejected by Google", rejected))
 	}
-	return store.SyncState{ETag: feed.ETag, LastModified: feed.LastModified, ContentHash: hash, LastSync: time.Now(),
-		Note: strings.Join(notes, ", ")}, nil
+	return strings.Join(res, ", ")
 }
 
 // instance identifies an event in a calendar: a master has an empty
@@ -312,6 +313,21 @@ type instance struct{ uid, originalStart string }
 type target struct {
 	gcal.Target
 	gc *gcal.Client
+}
+
+// listTagged lists the events tagged with the mapping. It refuses parsed
+// feed events that are empty while tagged events exist.
+func (t target) listTagged(ctx context.Context, events []ics.Event) ([]gcal.Event, error) {
+	tagged, err := t.gc.Tagged(ctx, t.CalendarID, t.MappingID)
+	if err != nil {
+		return nil, fmt.Errorf("list tagged events: %w", err)
+	}
+
+	// a broken upstream returning an empty calendar must not wipe the copy
+	if len(events) == 0 && len(tagged) > 0 {
+		return nil, errEmptyFeed
+	}
+	return tagged, nil
 }
 
 // apply brings the tagged events of the mapping in line with the feed
@@ -450,17 +466,25 @@ func (s *Syncer) Calendar(ctx context.Context, email string) (*gcal.Client, erro
 	if err != nil {
 		return nil, fmt.Errorf("load user: %w", err)
 	}
+	return newCalendar(ctx, s.OAuth, u.RefreshToken, s.CalendarOpts)
+}
 
-	ts := s.OAuth.TokenSource(ctx, &oauth2.Token{RefreshToken: string(u.RefreshToken)})
+// newCalendar makes a Calendar client from a refresh token; it is the one
+// place that builds one. A refresh token Google no longer accepts gives
+// ErrAccessRevoked.
+func newCalendar(ctx context.Context, oauth *oauth2.Config, refresh redact.Secret,
+	opts []option.ClientOption,
+) (*gcal.Client, error) {
+	ts := oauth.TokenSource(ctx, &oauth2.Token{RefreshToken: string(refresh)})
 	// refresh now, so a revoked token is told apart from API errors
-	if _, err = ts.Token(); err != nil {
+	if _, err := ts.Token(); err != nil {
 		if rerr, ok := errors.AsType[*oauth2.RetrieveError](err); ok && rerr.ErrorCode == "invalid_grant" {
 			return nil, ErrAccessRevoked
 		}
 		return nil, fmt.Errorf("refresh access token: %w", err)
 	}
 
-	gc, err := gcal.NewClient(ctx, oauth2.NewClient(ctx, ts), s.CalendarOpts...)
+	gc, err := gcal.NewClient(ctx, oauth2.NewClient(ctx, ts), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("new calendar client: %w", err)
 	}
