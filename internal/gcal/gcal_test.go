@@ -3,6 +3,7 @@ package gcal
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -10,6 +11,7 @@ import (
 	"google.golang.org/api/googleapi"
 
 	"github.com/Semior001/calsync/internal/gcal/gcaltest"
+	"github.com/Semior001/calsync/internal/ics"
 )
 
 func newTestClient(t *testing.T, srv *gcaltest.Server) *Client {
@@ -95,5 +97,372 @@ func TestClient_CreateCalendar(t *testing.T) {
 		var gerr *googleapi.Error
 		require.ErrorAs(t, err, &gerr)
 		assert.Equal(t, http.StatusForbidden, gerr.Code)
+	})
+}
+
+func TestClient_Import(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	const calID = "feed@group.calendar.google.com"
+
+	tests := []struct {
+		name string
+		tz   string
+		ev   ics.Event
+		want calendar.Event
+	}{
+		{
+			name: "timed recurring with TZID",
+			tz:   "Asia/Almaty",
+			ev: ics.Event{
+				UID: "rec-1@test", Summary: "Weekly", Description: "notes", Location: "Room 1", Status: "CONFIRMED", Sequence: 3,
+				Start:   ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+				End:     ics.Time{Time: time.Date(2026, 12, 7, 11, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+				RRules:  []string{"RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=10", "RDATE;TZID=Europe/Berlin:20261209T100000"},
+				ExDates: []ics.Time{{Time: time.Date(2026, 12, 14, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"}, {Date: "2026-12-21"}},
+			},
+			want: calendar.Event{
+				ICalUID: "rec-1@test", Summary: "Weekly", Description: "notes", Location: "Room 1", Sequence: 3,
+				Status: "confirmed", Transparency: "opaque",
+				Start: &calendar.EventDateTime{DateTime: "2026-12-07T10:00:00+01:00", TimeZone: "Europe/Berlin"},
+				End:   &calendar.EventDateTime{DateTime: "2026-12-07T11:00:00+01:00", TimeZone: "Europe/Berlin"},
+				Recurrence: []string{
+					"RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=10",
+					"RDATE;TZID=Europe/Berlin:20261209T100000",
+					"EXDATE:20261214T090000Z,20261221T090000Z",
+				},
+			},
+		},
+		{
+			name: "all-day series",
+			ev: ics.Event{
+				UID: "day@test", Summary: "Holiday", Status: "CONFIRMED",
+				Start:   ics.Time{Date: "2026-12-24"},
+				End:     ics.Time{Date: "2026-12-25"},
+				RRules:  []string{"RRULE:FREQ=YEARLY"},
+				ExDates: []ics.Time{{Date: "2027-12-24"}, {Time: time.Date(2028, 12, 24, 0, 0, 0, 0, time.UTC), TZID: "UTC"}},
+			},
+			want: calendar.Event{
+				ICalUID: "day@test", Summary: "Holiday", Status: "confirmed", Transparency: "opaque",
+				Start:      &calendar.EventDateTime{Date: "2026-12-24"},
+				End:        &calendar.EventDateTime{Date: "2026-12-25"},
+				Recurrence: []string{"RRULE:FREQ=YEARLY", "EXDATE;VALUE=DATE:20271224,20281224"},
+			},
+		},
+		{
+			name: "recurring UTC event gets a time zone",
+			ev: ics.Event{
+				UID: "utc@test", Status: "CONFIRMED",
+				Start:  ics.Time{Time: time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC), TZID: "UTC"},
+				End:    ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC), TZID: "UTC"},
+				RRules: []string{"RRULE:FREQ=DAILY;COUNT=3"},
+			},
+			want: calendar.Event{
+				ICalUID: "utc@test", Status: "confirmed", Transparency: "opaque",
+				Start:      &calendar.EventDateTime{DateTime: "2026-12-07T09:00:00Z", TimeZone: "UTC"},
+				End:        &calendar.EventDateTime{DateTime: "2026-12-07T10:00:00Z", TimeZone: "UTC"},
+				Recurrence: []string{"RRULE:FREQ=DAILY;COUNT=3"},
+			},
+		},
+		{
+			name: "floating series in calendar zone",
+			tz:   "Europe/Berlin",
+			ev: ics.Event{
+				UID: "float@test", Status: "CONFIRMED",
+				Start:   ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC), Floating: true},
+				End:     ics.Time{Time: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC), Floating: true},
+				RRules:  []string{"RRULE:FREQ=DAILY;COUNT=3"},
+				ExDates: []ics.Time{{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true}},
+			},
+			want: calendar.Event{
+				ICalUID: "float@test", Status: "confirmed", Transparency: "opaque",
+				Start:      &calendar.EventDateTime{DateTime: "2026-12-07T10:00:00", TimeZone: "Europe/Berlin"},
+				End:        &calendar.EventDateTime{DateTime: "2026-12-07T11:00:00", TimeZone: "Europe/Berlin"},
+				Recurrence: []string{"RRULE:FREQ=DAILY;COUNT=3", "EXDATE:20261208T090000Z"},
+			},
+		},
+		{
+			name: "floating without calendar zone falls back to UTC",
+			ev: ics.Event{
+				UID: "float-utc@test", Status: "CONFIRMED",
+				Start: ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC), Floating: true},
+				End:   ics.Time{Time: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC), Floating: true},
+			},
+			want: calendar.Event{
+				ICalUID: "float-utc@test", Status: "confirmed", Transparency: "opaque",
+				Start: &calendar.EventDateTime{DateTime: "2026-12-07T10:00:00", TimeZone: "UTC"},
+				End:   &calendar.EventDateTime{DateTime: "2026-12-07T11:00:00", TimeZone: "UTC"},
+			},
+		},
+		{
+			name: "tentative and transparent",
+			ev: ics.Event{
+				UID: "tt@test", Status: "TENTATIVE", Transparent: true,
+				Start: ics.Time{Date: "2026-12-10"},
+				End:   ics.Time{Date: "2026-12-11"},
+			},
+			want: calendar.Event{
+				ICalUID: "tt@test", Status: "tentative", Transparency: "transparent",
+				Start: &calendar.EventDateTime{Date: "2026-12-10"},
+				End:   &calendar.EventDateTime{Date: "2026-12-11"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := gcaltest.NewServer(t, 0)
+			srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+
+			require.NoError(t, newTestClient(t, srv).Import(t.Context(), calID, "m1", tt.tz, tt.ev))
+
+			events := srv.Events(calID)
+			require.Len(t, events, 1)
+			got := events[0]
+			assert.NotEmpty(t, got.Id)
+			got.Id = ""
+			tt.want.ExtendedProperties = &calendar.EventExtendedProperties{Private: map[string]string{"calsync-mapping": "m1"}}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestClient_ImportOverride(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	const calID = "feed"
+
+	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+	c := newTestClient(t, srv)
+
+	master := ics.Event{
+		UID: "rec@test", Summary: "Weekly", Status: "CONFIRMED",
+		Start:  ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+		End:    ics.Time{Time: time.Date(2026, 12, 7, 11, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+		RRules: []string{"RRULE:FREQ=WEEKLY;COUNT=4"},
+	}
+	override := ics.Event{
+		UID: "rec@test", Summary: "Moved", Status: "CONFIRMED",
+		Start:        ics.Time{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+		End:          ics.Time{Time: time.Date(2026, 12, 14, 13, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+		RRules:       []string{"RRULE:FREQ=WEEKLY;COUNT=4"}, // ignored on an override
+		RecurrenceID: &ics.Time{Time: time.Date(2026, 12, 14, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+	}
+	require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", master))
+	require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", override))
+
+	events := srv.Events(calID)
+	require.Len(t, events, 2)
+	assert.Nil(t, events[0].OriginalStartTime)
+	assert.Equal(t, &calendar.EventDateTime{DateTime: "2026-12-14T09:00:00Z", TimeZone: "Europe/Berlin"}, events[1].OriginalStartTime)
+	assert.Empty(t, events[1].Recurrence)
+	assert.Equal(t, "Moved", events[1].Summary)
+	assert.Equal(t, events[0].Id, events[1].RecurringEventId)
+
+	t.Run("repeat import updates instead of duplicating", func(t *testing.T) {
+		master.Summary = "Weekly v2"
+		override.Summary = "Moved v2"
+		require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", master))
+		require.NoError(t, c.Import(t.Context(), calID, "m1", "UTC", override))
+
+		again := srv.Events(calID)
+		require.Len(t, again, 2)
+		assert.Equal(t, events[0].Id, again[0].Id)
+		assert.Equal(t, "Weekly v2", again[0].Summary)
+		assert.Equal(t, events[1].Id, again[1].Id)
+		assert.Equal(t, "Moved v2", again[1].Summary)
+	})
+
+	t.Run("floating and all-day overrides", func(t *testing.T) {
+		require.NoError(t, c.Import(t.Context(), calID, "m1", "Europe/Berlin", ics.Event{
+			UID: "float@test", Status: "CONFIRMED",
+			Start:        ics.Time{Time: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), Floating: true},
+			End:          ics.Time{Time: time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC), Floating: true},
+			RecurrenceID: &ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true},
+		}))
+		require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+			UID: "day@test", Status: "CONFIRMED",
+			Start:        ics.Time{Date: "2026-12-26"},
+			End:          ics.Time{Date: "2026-12-27"},
+			RecurrenceID: &ics.Time{Date: "2026-12-25"},
+		}))
+
+		events := srv.Events(calID)
+		require.Len(t, events, 4)
+		assert.Equal(t, &calendar.EventDateTime{DateTime: "2026-12-08T09:00:00Z", TimeZone: "Europe/Berlin"}, events[2].OriginalStartTime)
+		assert.Equal(t, &calendar.EventDateTime{Date: "2026-12-25"}, events[3].OriginalStartTime)
+	})
+}
+
+func TestClient_ImportErrors(t *testing.T) {
+	const calID = "feed"
+	ev := ics.Event{UID: "a@test", Start: ics.Time{Date: "2026-12-10"}, End: ics.Time{Date: "2026-12-11"}}
+
+	t.Run("api error is wrapped", func(t *testing.T) {
+		srv := gcaltest.NewServer(t, 0)
+		srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+		srv.Fail(http.MethodPost, "/calendar/v3/calendars/feed/events/import", http.StatusForbidden)
+
+		err := newTestClient(t, srv).Import(t.Context(), calID, "m1", "", ev)
+		require.ErrorContains(t, err, "import event a@test: ")
+		var gerr *googleapi.Error
+		require.ErrorAs(t, err, &gerr)
+		assert.Equal(t, http.StatusForbidden, gerr.Code)
+	})
+
+	t.Run("unknown calendar time zone", func(t *testing.T) {
+		srv := gcaltest.NewServer(t, 0)
+		err := newTestClient(t, srv).Import(t.Context(), calID, "m1", "Nowhere/City", ev)
+		require.ErrorContains(t, err, `load calendar time zone "Nowhere/City"`)
+		assert.Empty(t, srv.Calls())
+	})
+
+	t.Run("fake rejects a recurring event without start time zone", func(t *testing.T) {
+		srv := gcaltest.NewServer(t, 0)
+		srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+		c := newTestClient(t, srv)
+
+		_, err := c.svc.Events.Import(calID, &calendar.Event{
+			ICalUID:    "r@test",
+			Start:      &calendar.EventDateTime{DateTime: "2026-12-07T10:00:00Z"},
+			End:        &calendar.EventDateTime{DateTime: "2026-12-07T11:00:00Z"},
+			Recurrence: []string{"RRULE:FREQ=DAILY"},
+		}).Context(t.Context()).Do()
+		var gerr *googleapi.Error
+		require.ErrorAs(t, err, &gerr)
+		assert.Equal(t, http.StatusBadRequest, gerr.Code)
+		assert.Empty(t, srv.Events(calID))
+	})
+}
+
+func TestClient_ByUID(t *testing.T) {
+	const calID = "feed"
+	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+	c := newTestClient(t, srv)
+
+	handID := srv.AddEvent(calID, calendar.Event{ICalUID: "hand@test", Summary: "by hand"})
+	srv.AddEvent(calID, calendar.Event{ICalUID: "other@test"})
+	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+		UID: "ours@test", Start: ics.Time{Date: "2026-12-10"}, End: ics.Time{Date: "2026-12-11"},
+	}))
+
+	t.Run("finds untagged event", func(t *testing.T) {
+		events, err := c.ByUID(t.Context(), calID, "hand@test")
+		require.NoError(t, err)
+		assert.Equal(t, []Event{{ID: handID, ICalUID: "hand@test"}}, events)
+	})
+
+	t.Run("reports the mapping of a tagged event", func(t *testing.T) {
+		events, err := c.ByUID(t.Context(), calID, "ours@test")
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		assert.Equal(t, "m1", events[0].Mapping)
+	})
+
+	t.Run("absent uid", func(t *testing.T) {
+		events, err := c.ByUID(t.Context(), calID, "missing@test")
+		require.NoError(t, err)
+		assert.Empty(t, events)
+	})
+
+	t.Run("api error is wrapped", func(t *testing.T) {
+		_, err := c.ByUID(t.Context(), "missing", "hand@test")
+		require.ErrorContains(t, err, "list events with uid hand@test: ")
+	})
+}
+
+func TestClient_Tagged(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	const calID = "feed"
+
+	srv := gcaltest.NewServer(t, 2)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+	c := newTestClient(t, srv)
+
+	srv.AddEvent(calID, calendar.Event{ICalUID: "hand@test"})
+	srv.AddEvent(calID, calendar.Event{ICalUID: "foreign@test", ExtendedProperties: &calendar.EventExtendedProperties{
+		Private: map[string]string{"other": "m1"},
+	}})
+	day := func(uid, date string) ics.Event {
+		return ics.Event{UID: uid, Start: ics.Time{Date: date}, End: ics.Time{Date: date}}
+	}
+	require.NoError(t, c.Import(t.Context(), calID, "m2", "", day("m2@test", "2026-12-10")))
+	for _, uid := range []string{"a@test", "b@test"} {
+		require.NoError(t, c.Import(t.Context(), calID, "m1", "", day(uid, "2026-12-10")))
+	}
+	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+		UID: "rec@test", RRules: []string{"RRULE:FREQ=DAILY"},
+		Start: ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+		End:   ics.Time{Time: time.Date(2026, 12, 7, 11, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+	}))
+	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+		UID:          "rec@test",
+		Start:        ics.Time{Time: time.Date(2026, 12, 8, 12, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+		End:          ics.Time{Time: time.Date(2026, 12, 8, 13, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+		RecurrenceID: &ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"},
+	}))
+	require.NoError(t, c.Import(t.Context(), calID, "m1", "", ics.Event{
+		UID: "day@test", Start: ics.Time{Date: "2026-12-26"}, End: ics.Time{Date: "2026-12-27"},
+		RecurrenceID: &ics.Time{Date: "2026-12-25"},
+	}))
+
+	events, err := c.Tagged(t.Context(), calID, "m1")
+	require.NoError(t, err)
+	for i := range events {
+		assert.NotEmpty(t, events[i].ID)
+		events[i].ID = ""
+	}
+	require.Len(t, events, 5)
+	assert.NotEmpty(t, events[3].RecurringEventID)
+	events[3].RecurringEventID = ""
+	assert.Equal(t, []Event{
+		{ICalUID: "a@test", Mapping: "m1"},
+		{ICalUID: "b@test", Mapping: "m1"},
+		{ICalUID: "rec@test", Mapping: "m1"},
+		{ICalUID: "rec@test", OriginalStart: "2026-12-08T09:00:00Z", Mapping: "m1"},
+		{ICalUID: "day@test", OriginalStart: "2026-12-25", Mapping: "m1"},
+	}, events)
+
+	t.Run("api error is wrapped", func(t *testing.T) {
+		_, err := c.Tagged(t.Context(), "missing", "m1")
+		require.ErrorContains(t, err, "list events of mapping m1: ")
+	})
+}
+
+func TestClient_Delete(t *testing.T) {
+	const calID = "feed"
+	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: calID, AccessRole: "owner"})
+	c := newTestClient(t, srv)
+
+	keep := srv.AddEvent(calID, calendar.Event{ICalUID: "keep@test"})
+	gone := srv.AddEvent(calID, calendar.Event{ICalUID: "gone@test"})
+
+	t.Run("removes the event", func(t *testing.T) {
+		require.NoError(t, c.Delete(t.Context(), calID, gone))
+		events := srv.Events(calID)
+		require.Len(t, events, 1)
+		assert.Equal(t, keep, events[0].Id)
+	})
+
+	t.Run("missing event is ok", func(t *testing.T) {
+		require.NoError(t, c.Delete(t.Context(), calID, gone))
+	})
+
+	t.Run("410 gone is ok", func(t *testing.T) {
+		srv.Fail(http.MethodDelete, "/calendar/v3/calendars/feed/events/x410", http.StatusGone)
+		require.NoError(t, c.Delete(t.Context(), calID, "x410"))
+	})
+
+	t.Run("other api error is wrapped", func(t *testing.T) {
+		srv.Fail(http.MethodDelete, "/calendar/v3/calendars/feed/events/x500", http.StatusInternalServerError)
+		err := c.Delete(t.Context(), calID, "x500")
+		require.ErrorContains(t, err, "delete event x500: ")
+		var gerr *googleapi.Error
+		require.ErrorAs(t, err, &gerr)
+		assert.Equal(t, http.StatusInternalServerError, gerr.Code)
 	})
 }
