@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/samber/lo"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/calendar/v3"
 
@@ -59,8 +58,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	st := oauthState{State: rand.Text(), Verifier: oauth2.GenerateVerifier(), Exp: time.Now().Add(stateTTL)}
 	val, err := s.sign(macState, st)
 	if err != nil {
-		slog.ErrorContext(r.Context(), "sign state", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.internalError(w, r, "sign state", err)
 		return
 	}
 	http.SetCookie(w, s.cookie(stateCookie, val, "/auth/", stateTTL))
@@ -85,36 +83,36 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, s.cookie(stateCookie, "", "/auth/", -1))
 	q := r.URL.Query()
 	if err != nil || time.Now().After(st.Exp) || !hmac.Equal([]byte(q.Get("state")), []byte(st.State)) {
-		message(w, http.StatusBadRequest, "Sign-in expired", "The sign-in request is invalid or expired.")
+		s.message(w, r, http.StatusBadRequest, "Sign-in expired", "The sign-in request is invalid or expired.")
 		return
 	}
 	if q.Get("code") == "" {
-		message(w, http.StatusBadRequest, "Sign-in cancelled", "Google did not complete the sign-in.")
+		s.message(w, r, http.StatusBadRequest, "Sign-in cancelled", "Google did not complete the sign-in.")
 		return
 	}
 
 	tok, err := s.OAuth.Exchange(ctx, q.Get("code"), oauth2.VerifierOption(st.Verifier))
 	if err != nil {
 		slog.WarnContext(ctx, "exchange oauth code", "error", err)
-		message(w, http.StatusBadGateway, "Sign-in failed", "Google did not accept the sign-in.")
+		s.message(w, r, http.StatusBadGateway, "Sign-in failed", "Google did not accept the sign-in.")
 		return
 	}
 
 	email, err := s.userEmail(r, tok)
 	if err != nil {
 		slog.WarnContext(ctx, "get user email", "error", err)
-		message(w, http.StatusBadGateway, "Sign-in failed", "Could not read the Google account.")
+		s.message(w, r, http.StatusBadGateway, "Sign-in failed", "Could not read the Google account.")
 		return
 	}
-	if email == "" || !s.allowed(email) {
+	if email == "" || !s.Allowed.Contains(email) {
 		slog.InfoContext(ctx, "sign-in rejected", "email", email)
-		message(w, http.StatusForbidden, "Access denied", "This Google account is not allowed to use calsync.")
+		s.message(w, r, http.StatusForbidden, "Access denied", "This Google account is not allowed to use calsync.")
 		return
 	}
 
 	scope, _ := tok.Extra("scope").(string)
 	if !slices.Contains(strings.Fields(scope), calendar.CalendarScope) {
-		message(w, http.StatusForbidden, "Calendar access needed",
+		s.message(w, r, http.StatusForbidden, "Calendar access needed",
 			"calsync needs access to your Google calendars. Sign in again and grant calendar access.")
 		return
 	}
@@ -123,25 +121,22 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		_, err = s.Store.User(ctx, email)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			message(w, http.StatusForbidden, "Sign in again",
+			s.message(w, r, http.StatusForbidden, "Sign in again",
 				"Google did not grant offline access. Sign in again to continue.")
 			return
 		case err != nil:
-			slog.ErrorContext(ctx, "load user", "error", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
+			s.internalError(w, r, "load user", err)
 			return
 		}
 	}
 	if err = s.Store.UpsertUser(ctx, email, redact.Secret(tok.RefreshToken)); err != nil {
-		slog.ErrorContext(ctx, "store user", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.internalError(w, r, "store user", err)
 		return
 	}
 
 	val, err := s.sign(macSession, session{Email: email, Exp: time.Now().Add(sessionTTL), Nonce: rand.Text()})
 	if err != nil {
-		slog.ErrorContext(ctx, "sign session", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.internalError(w, r, "sign session", err)
 		return
 	}
 	http.SetCookie(w, s.cookie(sessionCookie, val, "/", sessionTTL))
@@ -189,6 +184,11 @@ func (s *Server) requireUser(next func(http.ResponseWriter, *http.Request, sessi
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, ok := s.session(r)
 		if !ok {
+			// htmx does not swap a 401; reloading shows the login page and
+			// stops a pending row from polling forever
+			if r.Header.Get("HX-Request") == "true" {
+				w.Header().Set("HX-Refresh", "true")
+			}
 			http.Error(w, "sign in required", http.StatusUnauthorized)
 			return
 		}
@@ -218,7 +218,7 @@ func (s *Server) session(r *http.Request) (session, bool) {
 	if err = s.verify(macSession, c.Value, &sess); err != nil {
 		return session{}, false
 	}
-	if time.Now().After(sess.Exp) || !s.allowed(sess.Email) {
+	if time.Now().After(sess.Exp) || !s.Allowed.Contains(sess.Email) {
 		return session{}, false
 	}
 	return sess, true
@@ -227,11 +227,6 @@ func (s *Server) session(r *http.Request) (session, bool) {
 // csrfToken returns the CSRF token bound to the session.
 func (s *Server) csrfToken(sess session) string {
 	return base64.RawURLEncoding.EncodeToString(s.mac(macCSRF + sess.Nonce))
-}
-
-// allowed reports whether email is in Allowed, ignoring case.
-func (s *Server) allowed(email string) bool {
-	return lo.ContainsBy(s.Allowed, func(a string) bool { return strings.EqualFold(a, email) })
 }
 
 // cookie makes an HttpOnly, SameSite=Lax cookie, Secure when the public

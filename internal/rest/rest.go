@@ -5,15 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html/template"
-	"log/slog"
-	"net"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"time"
 
 	"golang.org/x/oauth2"
 
+	"github.com/Semior001/calsync/internal/allowlist"
+	"github.com/Semior001/calsync/internal/mirror"
 	"github.com/Semior001/calsync/internal/redact"
 	"github.com/Semior001/calsync/internal/store"
 )
@@ -25,19 +25,23 @@ const shutdownTimeout = 10 * time.Second
 type Server struct {
 	Store       *store.Store
 	OAuth       *oauth2.Config
-	UserInfoURL string        // OpenID Connect userinfo endpoint
-	URL         *url.URL      // public URL of the web UI
-	Allowed     []string      // emails allowed to sign in, matched ignoring case
-	Secret      redact.Secret // signs cookies and CSRF tokens
+	UserInfoURL string           // OpenID Connect userinfo endpoint
+	URL         *url.URL         // public URL of the web UI
+	Allowed     allowlist.Emails // emails allowed to sign in
+	Secret      redact.Secret    // signs cookies and CSRF tokens
+
+	Syncer  *mirror.Syncer // syncs mappings and makes the users' Calendar clients
+	Version string         // shown in the page footer
 }
 
 // Run serves HTTP on listen until ctx is done, then drains open requests.
+// Requests do not inherit the cancellation of ctx, so a running delete or
+// create finishes during the drain.
 func (s *Server) Run(ctx context.Context, listen string) error {
 	srv := &http.Server{
 		Addr:              listen,
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
 	errCh := make(chan error, 1)
@@ -65,6 +69,15 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /auth/login", s.login)
 	mux.HandleFunc("GET /auth/callback", s.callback)
 	mux.HandleFunc("POST /auth/logout", s.requireUser(s.logout))
+	mux.HandleFunc("GET /{$}", s.index)
+	mux.HandleFunc("GET /mappings/new", s.requireUser(s.newForm))
+	mux.HandleFunc("POST /mappings", s.requireUser(s.createMapping))
+	mux.HandleFunc("GET /mappings/{id}", s.requireUser(s.getMapping))
+	mux.HandleFunc("POST /mappings/{id}/sync", s.requireUser(s.syncMapping))
+	mux.HandleFunc("DELETE /mappings/{id}", s.requireUser(s.deleteMapping))
+
+	static, _ := fs.Sub(webFS, "web") // cannot fail: "web" is a valid path
+	mux.Handle("GET /static/", http.FileServerFS(static))
 	return frameDeny(mux)
 }
 
@@ -75,24 +88,4 @@ func frameDeny(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
-}
-
-var messageTmpl = template.Must(template.New("message").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>calsync</title></head>
-<body>
-<h1>{{.Title}}</h1>
-<p>{{.Text}}</p>
-<p><a href="/auth/login">Sign in again</a></p>
-</body>
-</html>
-`))
-
-// message renders a page telling the user why sign-in did not go through.
-func message(w http.ResponseWriter, status int, title, text string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	if err := messageTmpl.Execute(w, struct{ Title, Text string }{title, text}); err != nil {
-		slog.Warn("render message page", "error", err)
-	}
 }

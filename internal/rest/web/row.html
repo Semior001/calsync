@@ -1,0 +1,25 @@
+{{define "row" -}}
+<tr id="mapping-{{.ID}}"{{if .Pending}} hx-get="/mappings/{{.ID}}" hx-trigger="every 2s" hx-swap="outerHTML"{{end}}>
+<td>{{.Host}}</td>
+<td>{{.CalendarName}}</td>
+<td>{{.LastSync}}</td>
+<td>
+{{- if .Error}}<span class="error">{{.Error}}</span>
+{{- else if .Busy}}<span class="error">busy, try again</span>
+{{- else if .Pending}}<span>syncing...</span>
+{{- else if .LastError}}<span class="error">{{.LastError}}</span>
+{{- else if .Note}}<span class="error">{{.Note}}</span>
+{{- else}}<span>ok</span>{{end -}}
+</td>
+<td class="actions">
+<button hx-post="/mappings/{{.ID}}/sync" hx-target="#mapping-{{.ID}}" hx-swap="outerHTML">Sync now</button>
+<button hx-delete="/mappings/{{.ID}}" hx-target="#mapping-{{.ID}}" hx-swap="outerHTML"
+ hx-confirm="Delete this feed and the events it imported?" hx-indicator="#deleting-{{.ID}}">Delete</button>
+<span id="deleting-{{.ID}}" class="htmx-indicator">deleting...</span>
+</td>
+</tr>
+{{- end}}
+
+{{define "created" -}}
+<template><tbody hx-swap-oob="beforeend:#mappings">{{template "row" .}}</tbody></template>
+{{- end}}

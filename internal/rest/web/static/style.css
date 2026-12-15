@@ -1,0 +1,15 @@
+body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 0 auto; padding: 1rem; color: #222; }
+header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #ddd; }
+header h1 { font-size: 1.4rem; }
+.logout span { margin-right: 0.5rem; color: #555; }
+table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
+th, td { text-align: left; padding: 0.4rem; border-bottom: 1px solid #eee; vertical-align: top; }
+.actions { white-space: nowrap; }
+.error { color: #b00020; }
+.hint { color: #555; font-size: 0.9rem; }
+form label { display: block; margin: 0.5rem 0; }
+form input[type=url], form input[type=text], form select { width: 100%; max-width: 30rem; }
+.button, button { padding: 0.3rem 0.8rem; }
+.htmx-indicator { display: none; color: #555; }
+.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline; }
+footer { margin-top: 2rem; color: #888; font-size: 0.8rem; }

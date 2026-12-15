@@ -1,0 +1,14 @@
+{{define "index" -}}
+<section>
+<table>
+<thead>
+<tr><th>Feed</th><th>Calendar</th><th>Last sync</th><th>Status</th><th></th></tr>
+</thead>
+<tbody id="mappings">
+{{range .Rows}}{{template "row" .}}{{end}}
+</tbody>
+</table>
+<p><button hx-get="/mappings/new" hx-target="#new-mapping">Add feed</button></p>
+<div id="new-mapping"></div>
+</section>
+{{- end}}

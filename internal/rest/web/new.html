@@ -1,0 +1,19 @@
+{{define "new" -}}
+<form hx-post="/mappings" hx-target="#new-mapping">
+{{- if .Error}}
+<p class="error">{{.Error}}</p>
+{{- end}}
+<label>Feed URL <input type="url" name="url" value="{{.URL}}" placeholder="https://example.com/calendar.ics" required></label>
+<label>Calendar
+<select name="calendar" hx-on:change="this.form.elements.calendar_name.parentElement.hidden = this.value !== 'new'">
+<option value="new"{{if eq .Calendar "new"}} selected{{end}}>New calendar...</option>
+{{- range .Calendars}}
+<option value="{{.ID}}"{{if .Used}} disabled{{end}}{{if .Selected}} selected{{end}}>{{.Name}}{{if .Primary}} (primary, not recommended){{end}}{{if .Used}} (in use){{end}}</option>
+{{- end}}
+</select>
+</label>
+<label{{if ne .Calendar "new"}} hidden{{end}}>New calendar name <input type="text" name="calendar_name" value="{{.Name}}"></label>
+<p class="hint">Use a dedicated calendar for each feed: calsync deletes events it imported when they leave the feed.</p>
+<button type="submit">Add</button>
+</form>
+{{- end}}

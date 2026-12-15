@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +22,9 @@ import (
 	"golang.org/x/oauth2"
 	"google.golang.org/api/calendar/v3"
 
+	"github.com/Semior001/calsync/internal/gcal/gcaltest"
+	"github.com/Semior001/calsync/internal/ics"
+	"github.com/Semior001/calsync/internal/mirror"
 	"github.com/Semior001/calsync/internal/redact"
 	"github.com/Semior001/calsync/internal/store"
 )
@@ -35,10 +39,15 @@ const (
 type google struct {
 	*httptest.Server
 
-	mu       sync.Mutex
-	token    string // token endpoint response body
-	userinfo string // userinfo endpoint response body
-	verifier string // code_verifier of the last exchange
+	mu             sync.Mutex
+	token          string // token endpoint response body
+	userinfo       string // userinfo endpoint response body
+	userinfoStatus int    // userinfo response status, 0 means 200
+	verifier       string // code_verifier of the last exchange
+	revoked        bool   // a refresh answers invalid_grant
+
+	// when set, a refresh signals entered and waits for release
+	entered, release chan struct{}
 }
 
 func (g *google) set(token, userinfo string) {
@@ -61,6 +70,8 @@ type env struct {
 	h      http.Handler
 	store  *store.Store
 	google *google
+	cal    *gcaltest.Server
+	dbPath string
 }
 
 func newEnv(t *testing.T, publicURL string) *env {
@@ -69,16 +80,39 @@ func newEnv(t *testing.T, publicURL string) *env {
 	g := &google{token: tokenBody("refresh-1", allScopes), userinfo: userinfoBody("User@Example.com", true)}
 	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
+		entered, release := g.entered, g.release
+		g.mu.Unlock()
+		if entered != nil && r.PostFormValue("grant_type") == "refresh_token" {
+			entered <- struct{}{}
+			<-release
+		}
+
+		g.mu.Lock()
 		defer g.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/token":
+			if r.PostFormValue("grant_type") == "refresh_token" && g.revoked {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"error":"invalid_grant"}`)
+				return
+			}
+			if r.PostFormValue("grant_type") == "refresh_token" {
+				// the access token names the refresh token, so calendar calls
+				// show whose credentials they use
+				_, _ = fmt.Fprintf(w, `{"access_token":"access-%s","token_type":"Bearer","expires_in":3600}`,
+					r.PostFormValue("refresh_token"))
+				return
+			}
 			g.verifier = r.PostFormValue("code_verifier")
 			_, _ = fmt.Fprint(w, g.token)
 		case "/userinfo":
 			if r.Header.Get("Authorization") != "Bearer access" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
+			}
+			if g.userinfoStatus != 0 {
+				w.WriteHeader(g.userinfoStatus)
 			}
 			_, _ = fmt.Fprint(w, g.userinfo)
 		default:
@@ -87,7 +121,8 @@ func newEnv(t *testing.T, publicURL string) *env {
 	}))
 	t.Cleanup(g.Close)
 
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "calsync.db"))
+	dbPath := filepath.Join(t.TempDir(), "calsync.db")
+	st, err := store.Open(t.Context(), dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 
@@ -106,7 +141,13 @@ func newEnv(t *testing.T, publicURL string) *env {
 		Allowed:     []string{"USER@example.com", "other@example.com"},
 		Secret:      "session-secret",
 	}
-	return &env{srv: s, h: s.routes(), store: st, google: g}
+	cal := gcaltest.NewServer(t, 0)
+	s.Version = "v-test"
+	s.Syncer = mirror.NewSyncer(mirror.Config{
+		Store: st, OAuth: s.OAuth, Fetcher: &ics.Fetcher{Client: http.DefaultClient, MaxSize: 1 << 20},
+		CalendarOpts: cal.Options(), Interval: time.Hour, Allowed: s.Allowed,
+	})
+	return &env{srv: s, h: s.routes(), store: st, google: g, cal: cal, dbPath: dbPath}
 }
 
 func (e *env) do(t *testing.T, req *http.Request) *http.Response {
@@ -308,14 +349,20 @@ func TestServer_Callback(t *testing.T) {
 	})
 
 	t.Run("google errors", func(t *testing.T) {
-		tests := map[string]struct{ token, userinfo string }{
+		tests := map[string]struct {
+			token, userinfo string
+			userinfoStatus  int
+		}{
 			"exchange rejected": {token: `{"error":"invalid_grant"}`, userinfo: userinfoBody(testEmail, true)},
 			"userinfo garbage":  {token: tokenBody("refresh-1", allScopes), userinfo: `not json`},
+			"userinfo status": {token: tokenBody("refresh-1", allScopes), userinfo: userinfoBody(testEmail, true),
+				userinfoStatus: http.StatusInternalServerError},
 		}
 		for name, tt := range tests {
 			t.Run(name, func(t *testing.T) {
 				e := newEnv(t, "https://calsync.example.com")
 				e.google.set(tt.token, tt.userinfo)
+				e.google.userinfoStatus = tt.userinfoStatus
 				resp := e.callback(t)
 				assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
 				assert.Nil(t, findCookie(resp, sessionCookie))
@@ -407,11 +454,28 @@ func TestServer_RequireUser(t *testing.T) {
 		})
 	}
 
+	t.Run("htmx request without session reloads the page", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/x", http.NoBody)
+		req.Header.Set("HX-Request", "true")
+		rec := httptest.NewRecorder()
+		h(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.Equal(t, "true", rec.Header().Get("HX-Refresh"), "htmx reloads instead of polling on")
+	})
+
+	t.Run("plain request without session is not told to refresh", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest(http.MethodGet, "/x", http.NoBody))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.Empty(t, rec.Header().Get("HX-Refresh"))
+	})
+
 	t.Run("allowlist change locks the user out", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/x", http.NoBody)
 		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: valid})
+		prev := e.srv.Allowed
 		e.srv.Allowed = []string{"other@example.com"}
-		t.Cleanup(func() { e.srv.Allowed = []string{testEmail} })
+		t.Cleanup(func() { e.srv.Allowed = prev })
 		rec := httptest.NewRecorder()
 		h(rec, req)
 		assert.Equal(t, http.StatusUnauthorized, rec.Code)
@@ -480,18 +544,80 @@ func TestServer_FrameDeny(t *testing.T) {
 func TestServer_Run(t *testing.T) {
 	e := newEnv(t, "https://calsync.example.com")
 
-	t.Run("stops on cancel", func(t *testing.T) {
+	start := func(t *testing.T) (addr string, cancel context.CancelFunc, done <-chan error) {
+		t.Helper()
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr = l.Addr().String()
+		require.NoError(t, l.Close())
+
 		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() { done <- e.srv.Run(ctx, "127.0.0.1:0") }()
-		time.Sleep(50 * time.Millisecond)
-		cancel()
+		ch := make(chan error, 1)
+		go func() { ch <- e.srv.Run(ctx, addr) }()
+		require.Eventually(t, func() bool {
+			resp, err := http.Get("http://" + addr + "/static/style.css")
+			if err != nil {
+				return false
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode == http.StatusOK
+		}, 5*time.Second, 10*time.Millisecond, "server answers")
+		return addr, cancel, ch
+	}
+	wait := func(t *testing.T, done <-chan error) {
+		t.Helper()
 		select {
 		case err := <-done:
 			require.NoError(t, err)
 		case <-time.After(5 * time.Second):
 			t.Fatal("Run did not return after cancel")
 		}
+	}
+
+	t.Run("stops on cancel", func(t *testing.T) {
+		_, cancel, done := start(t)
+		cancel()
+		wait(t, done)
+	})
+
+	t.Run("drains a running request without canceling it", func(t *testing.T) {
+		require.NoError(t, e.store.UpsertUser(t.Context(), testEmail, "refresh-1"))
+		e.cal.AddCalendar(calendar.CalendarListEntry{Id: "work-cal", Summary: "Work", AccessRole: "owner"})
+		entered, release := make(chan struct{}), make(chan struct{})
+		e.google.mu.Lock()
+		e.google.entered, e.google.release = entered, release
+		e.google.mu.Unlock()
+
+		addr, cancel, done := start(t)
+		cookie := &http.Cookie{Name: sessionCookie, Value: e.sessionValue(t, testEmail)}
+		type result struct {
+			status int
+			body   string
+		}
+		got := make(chan result, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/mappings/new", http.NoBody)
+			req.AddCookie(cookie)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				got <- result{body: err.Error()}
+				return
+			}
+			defer resp.Body.Close()
+			b, _ := io.ReadAll(resp.Body)
+			got <- result{status: resp.StatusCode, body: string(b)}
+		}()
+
+		<-entered // the request waits for the token refresh
+		cancel()
+		time.Sleep(50 * time.Millisecond) // let shutdown start
+		close(release)
+
+		res := <-got
+		assert.Equal(t, http.StatusOK, res.status)
+		assert.Contains(t, res.body, `<option value="work-cal">Work</option>`, "request finished with its context alive")
+		assert.NotContains(t, res.body, "Could not reach Google Calendar")
+		wait(t, done)
 	})
 
 	t.Run("bad listen address", func(t *testing.T) {
