@@ -1,0 +1,33 @@
+# calsync behind a reverse proxy that terminates TLS for URL.
+#
+# Environment (e.g. from .env), see docs/setup.md:
+#   GOOGLE_CLIENT_ID      OAuth client id of the Google Cloud project
+#   GOOGLE_CLIENT_SECRET  OAuth client secret of the Google Cloud project
+#   URL                   public URL of the web UI, e.g. https://calsync.example.com
+#   SESSION_SECRET        random secret signing the session cookie, 32+ characters
+#   ALLOWED_EMAILS        comma-separated Google accounts allowed to sign in
+#   SYNC_INTERVAL         interval between syncs (default 15m)
+#   LOG_LEVEL             debug, info, warn or error (default info)
+#   CALSYNC_PORT          host port of the web UI on 127.0.0.1 (default 8080)
+services:
+  calsync:
+    image: ghcr.io/semior001/calsync:main
+    restart: unless-stopped
+    environment:
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?set the OAuth client id}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?set the OAuth client secret}
+      URL: ${URL:?set the public URL of the web UI}
+      SESSION_SECRET: ${SESSION_SECRET:?set the session secret}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set the allowed Google accounts}
+      SYNC_INTERVAL: ${SYNC_INTERVAL:-15m}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_PATH: /data/calsync.db
+      LISTEN: :8080
+    ports:
+      # loopback only: the TLS proxy on this host is the way in
+      - 127.0.0.1:${CALSYNC_PORT:-8080}:8080
+    volumes:
+      - data:/data
+
+volumes:
+  data:

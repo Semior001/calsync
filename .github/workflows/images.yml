@@ -1,0 +1,87 @@
+name: images
+
+on:
+  push:
+    branches: [main]
+    # release tags only: each moves :latest
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  # a PR build only checks the image builds; code is checked by ci
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker-bake.hcl
+      - go.mod
+      - go.sum
+      - .github/workflows/images.yml
+
+permissions:
+  contents: read
+  packages: write
+
+# a publish for main or a tag always finishes; only PR builds are superseded
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bake:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # the image name lives in docker-bake.hcl, tags and the version come
+      # from the git ref; bake reads its variables from the environment
+      - name: derive tags from the git ref
+        run: |
+          case "$GITHUB_REF_TYPE/$GITHUB_EVENT_NAME" in
+            tag/push)
+              tags="$GITHUB_REF_NAME,latest"
+              version="$GITHUB_REF_NAME"
+              ;;
+            branch/push)
+              version="sha-${GITHUB_SHA::7}"
+              tags="$version,main"
+              ;;
+            *)
+              # PR refs (<n>/merge) and merge commits are not valid tags,
+              # and nothing is pushed anyway
+              tags=pr
+              version=pr
+              ;;
+          esac
+          {
+            echo "TAGS=$tags"
+            echo "VERSION=$version"
+            echo "REVISION=$GITHUB_SHA"
+            echo "BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - if: github.event_name == 'push'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # source: . builds the checkout with .dockerignore applied, the same
+      # tree the Taskfile builds; the file is named because bake would
+      # otherwise also load docker-compose.yml
+      - uses: docker/bake-action@v7
+        with:
+          source: .
+          files: docker-bake.hcl
+          push: ${{ github.event_name == 'push' }}
+
+  # every published main goes to the host: the updater pulls the image and
+  # recreates calsync. async: the proxy in front of the updater gives up
+  # after 30s, so the job only checks that the update was accepted
+  deploy:
+    needs: bake
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: curl updater
+        run: curl --fail --silent --show-error --max-time 60 "https://upd.semior.dev/update/calsync/${{ secrets.UPDATER_TOKEN }}?async=1"

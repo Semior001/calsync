@@ -1,0 +1,44 @@
+name: cleanup
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  packages: write
+
+jobs:
+  versions:
+    runs-on: ubuntu-latest
+    steps:
+      # Deleting untagged versions is safe only while every pushed image is a
+      # single manifest, not an index; see the attest comment in
+      # docker-bake.hcl.
+      #
+      # Selection is on tags, not actions/delete-package-versions: its
+      # ignore-versions regex is matched against the version name, which for
+      # a container is the digest, so it cannot protect latest, main or vX.Y.Z.
+      # Only versions whose every tag is sha-* are candidates for the keep
+      # limit, anything else tagged is never touched.
+      - name: delete untagged and old sha-* versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: calsync
+          KEEP: 10
+        run: |
+          set -euo pipefail
+          # the package belongs to a user account, not an organization
+          base="/users/$OWNER/packages/container/$PACKAGE/versions"
+          ids=$(gh api --paginate "$base?per_page=100" | jq -rs --argjson keep "$KEEP" '
+            add
+            | map(.tags = .metadata.container.tags)
+            | (map(select(.tags | length == 0))
+               + (map(select((.tags | length > 0) and all(.tags[]; test("^sha-[0-9a-f]+$"))))
+                  | sort_by(.created_at) | reverse | .[$keep:]))
+            | .[].id')
+          for id in $ids; do
+            echo "delete $PACKAGE version $id"
+            gh api -X DELETE "$base/$id"
+          done
