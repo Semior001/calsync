@@ -1,13 +1,75 @@
 # calsync
 
-calsync copies events from ICS feeds into dedicated native Google calendars.
-Some apps, for example inyourface, read only native Google calendars. They
-ignore ICS subscriptions added to Google, so each feed needs a real copy.
-calsync keeps that copy: a background loop syncs every feed on an interval,
-and a small web UI with Google sign-in adds, deletes and syncs the mappings
-of feed to calendar.
+calsync copies events from ICS feeds into native Google calendars and keeps
+the copies up to date.
 
-Setup and deployment: [`docs/setup.md`](docs/setup.md). Sync rules and the
-reasons behind them: [`docs/design.md`](docs/design.md). Privacy policy and
-terms of service: [`docs/privacy-policy.md`](docs/privacy-policy.md),
-[`docs/terms.md`](docs/terms.md).
+![calsync feed list](docs/images/feeds.png)
+
+## Why
+
+Many services publish a calendar only as an ICS feed: Outlook, school
+timetables, sports clubs, booking systems. Google Calendar can subscribe to
+such a feed, but some apps that read your Google calendars ignore these
+subscriptions. They see only calendars that hold real Google events.
+
+calsync makes those real events. It reads each feed on a schedule and
+imports its events into a Google calendar that you choose. When an event
+changes or leaves the feed, calsync updates or deletes its copy.
+
+## How to use it
+
+1. Open calsync and sign in with your Google account. Only accounts that
+   the operator allows can sign in.
+2. Click "Add feed". Paste the ICS feed URL and pick a calendar. The
+   default, "New calendar...", creates a new Google calendar for the feed.
+3. Click "Add". calsync imports the feed at once and then syncs it on a
+   schedule, every 15 minutes by default.
+
+![adding a feed](docs/images/add-feed.png)
+
+Each row shows the feed host, the target calendar, the time of the last
+sync and its status:
+
+| Status | Meaning |
+|---|---|
+| `ok` | The last sync worked. |
+| `syncing...` | A sync is queued or running. The row updates when it ends. |
+| `busy, try again` | The sync queue is full. Click "Sync now" again later. |
+| `N events skipped: UID already in calendar` | The calendar already holds events with the same ID that this feed did not create. calsync leaves them alone and skips the feed's copies. |
+| `N events skipped: rejected by Google` | Google refused these events, for example because of a bad time range. The other events still sync. |
+| `Google access revoked or expired, sign in again` | Sign in again to restore the sync. |
+| any other red text | The last sync failed, for example because the feed returned an error. calsync tries again on the next sync. |
+
+"Sync now" syncs a feed at once. "Delete" removes the feed and deletes every
+event calsync imported for it.
+
+## What calsync changes in your calendars
+
+- calsync tags each event it imports. It changes and deletes only events
+  with its own tag. Events you created yourself stay untouched.
+- Use a separate calendar for each feed. calsync deletes its copy of an
+  event when the event leaves the feed, so a shared calendar is harder to
+  follow.
+- An empty feed deletes nothing. When a feed that had events comes back
+  empty, calsync shows an error and keeps the events. Delete the feed in
+  calsync to remove them.
+
+## Run your own
+
+calsync is a single Go binary with a SQLite database. It ships as the
+container image `ghcr.io/semior001/calsync`. You need a Google Cloud
+project with an OAuth client, and an HTTPS URL on a domain you own for the
+sign-in callback. The host can stay on an intranet.
+
+[`docs/setup.md`](docs/setup.md) describes the Google Cloud setup, the
+configuration and a Docker Compose deployment.
+
+## More documentation
+
+- [`docs/setup.md`](docs/setup.md): Google Cloud setup, configuration,
+  deployment.
+- [`docs/design.md`](docs/design.md): sync rules and the reasons behind
+  them.
+- [`docs/privacy-policy.md`](docs/privacy-policy.md): what calsync stores
+  and how it uses Google data.
+- [`docs/terms.md`](docs/terms.md): terms of service.
