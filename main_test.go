@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"io"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,15 +33,16 @@ func clearEnv(t *testing.T) {
 
 func TestRun_ServeFromEnv(t *testing.T) {
 	clearEnv(t)
+	dbPath := filepath.Join(t.TempDir(), "calsync.db")
 	for k, v := range map[string]string{
 		"LOG_LEVEL":            "debug",
 		"GOOGLE_CLIENT_ID":     "cid",
 		"GOOGLE_CLIENT_SECRET": "csecret",
 		"URL":                  "https://calsync.example.com",
-		"SESSION_SECRET":       "ssecret",
+		"SESSION_SECRET":       "0123456789abcdef0123456789abcdef",
 		"ALLOWED_EMAILS":       "a@example.com,b@example.com",
-		"LISTEN":               ":9090",
-		"DB_PATH":              "/tmp/x.db",
+		"LISTEN":               "127.0.0.1:0",
+		"DB_PATH":              dbPath,
 		"SYNC_INTERVAL":        "5m",
 	} {
 		t.Setenv(k, v)
@@ -48,19 +52,25 @@ func TestRun_ServeFromEnv(t *testing.T) {
 	prevVersion, prevBuildDate := version, buildDate
 	t.Cleanup(func() { version, buildDate = prevVersion, prevBuildDate })
 	version, buildDate = "v9.9.9", "2026-01-01T00:00:00Z"
+	// run sets a debug logger as the default; later tests get the old one
+	prevLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
+	// serve runs until the context is done
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
 	var opts options
-	require.NoError(t, run(t.Context(), []string{"serve"}, &opts, io.Discard))
+	require.NoError(t, run(ctx, []string{"serve"}, &opts, io.Discard, io.Discard))
 
 	s := opts.Serve
 	assert.Equal(t, "debug", s.Shared.LogLevel)
 	assert.Equal(t, "cid", s.Google.ClientID)
 	assert.Equal(t, redact.Secret("csecret"), s.Google.ClientSecret)
 	assert.Equal(t, "https://calsync.example.com", s.URL)
-	assert.Equal(t, redact.Secret("ssecret"), s.SessionSecret)
+	assert.Equal(t, redact.Secret("0123456789abcdef0123456789abcdef"), s.SessionSecret)
 	assert.Equal(t, []string{"a@example.com", "b@example.com"}, s.AllowedEmails)
-	assert.Equal(t, ":9090", s.Listen)
-	assert.Equal(t, "/tmp/x.db", s.DBPath)
+	assert.Equal(t, "127.0.0.1:0", s.Listen)
+	assert.Equal(t, dbPath, s.DBPath)
 	assert.Equal(t, 5*time.Minute, s.SyncInterval)
 	assert.NotNil(t, s.Context)
 	assert.Equal(t, "v9.9.9", s.Version)
@@ -69,14 +79,18 @@ func TestRun_ServeFromEnv(t *testing.T) {
 
 func TestRun_ServeDefaults(t *testing.T) {
 	clearEnv(t)
+	// parse only: serve with the defaults would open /data/calsync.db
 	var opts options
-	require.NoError(t, run(t.Context(), []string{
+	p := flags.NewParser(&opts, flags.HelpFlag|flags.PassDoubleDash)
+	p.CommandHandler = func(flags.Commander, []string) error { return nil }
+	_, err := p.ParseArgs([]string{
 		"serve", "--google.client-id", "cid", "--google.client-secret", "cs",
 		"--url", "http://localhost:8080", "--session-secret", "ss", "--allowed-emails", "a@example.com",
-	}, &opts, io.Discard))
+	})
+	require.NoError(t, err)
 
 	s := opts.Serve
-	assert.Equal(t, "info", s.Shared.LogLevel)
+	assert.Equal(t, "info", opts.LogLevel)
 	assert.Equal(t, ":8080", s.Listen)
 	assert.Equal(t, "/data/calsync.db", s.DBPath)
 	assert.Equal(t, 15*time.Minute, s.SyncInterval)
@@ -121,7 +135,7 @@ func TestRun_Errors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			clearEnv(t)
 			var usage strings.Builder
-			err := run(t.Context(), tt.args, &options{}, &usage)
+			err := run(t.Context(), tt.args, &options{}, io.Discard, &usage)
 			require.Error(t, err)
 
 			var code cmd.ErrCode
@@ -138,6 +152,21 @@ func TestRun_Errors(t *testing.T) {
 
 func TestRun_Help(t *testing.T) {
 	clearEnv(t)
-	require.NoError(t, run(t.Context(), []string{"--help"}, &options{}, io.Discard))
-	require.NoError(t, run(t.Context(), []string{"serve", "--help"}, &options{}, io.Discard))
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "top level", args: []string{"--help"}, want: "serve"},
+		{name: "serve", args: []string{"serve", "--help"}, want: "--allowed-emails"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			require.NoError(t, run(t.Context(), tt.args, &options{}, &stdout, &stderr))
+			assert.Contains(t, stdout.String(), "Usage:")
+			assert.Contains(t, stdout.String(), tt.want)
+			assert.Empty(t, stderr.String())
+		})
+	}
 }

@@ -31,7 +31,7 @@ type options struct {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx, os.Args[1:], &options{}, os.Stderr)
+	err := run(ctx, os.Args[1:], &options{}, os.Stdout, os.Stderr)
 	stop()
 	if err == nil {
 		return
@@ -43,16 +43,16 @@ func main() {
 	os.Exit(int(code))
 }
 
-// run parses args into opts and executes the selected command. On a usage
-// error it writes the help to usage.
-func run(ctx context.Context, args []string, opts *options, usage io.Writer) error {
+// run parses args into opts and executes the selected command. Requested
+// help goes to stdout; logs and the help after a usage error go to stderr.
+func run(ctx context.Context, args []string, opts *options, stdout, stderr io.Writer) error {
 	p := flags.NewParser(opts, flags.HelpFlag|flags.PassDoubleDash)
 	p.CommandHandler = func(command flags.Commander, args []string) error {
 		var lvl slog.Level
 		if err := lvl.UnmarshalText([]byte(opts.LogLevel)); err != nil {
 			return fmt.Errorf("parse log level: %w", err)
 		}
-		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
+		slog.SetDefault(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: lvl})))
 
 		if c, ok := command.(interface{ SetCommonOpts(cmd.CommonOpts) }); ok {
 			c.SetCommonOpts(cmd.CommonOpts{Context: ctx, Shared: opts.Options, Version: version, BuildDate: buildDate})
@@ -66,10 +66,12 @@ func run(ctx context.Context, args []string, opts *options, usage io.Writer) err
 	case err == nil:
 		return nil
 	case errors.As(err, &ferr) && errors.Is(ferr.Type, flags.ErrHelp):
-		fmt.Println(ferr.Message)
+		if _, werr := fmt.Fprintln(stdout, ferr.Message); werr != nil {
+			return fmt.Errorf("write help: %w", werr)
+		}
 		return nil
 	case errors.As(err, &ferr):
-		p.WriteHelp(usage)
+		p.WriteHelp(stderr)
 		return fmt.Errorf("parse options: %w: %w", err, cmd.ExitUsage)
 	default:
 		return err
