@@ -16,7 +16,11 @@ sync when behaviour, options or deployment change.
   new numbered file; never edit an applied one.
 - `internal/ics` - feed fetch (conditional GET, size cap, URL-free errors)
   and parse into `ics.Event`, with TZID normalisation in `tz.go`.
-  `ics.Hash` is the feed hash over parsed events.
+  `ics.Hash` is the feed hash over parsed events. `ics.Expand` expands
+  masters and overrides into `ics.Instance` within `[from, to)` for the
+  week view and preview (`github.com/teambition/rrule-go`; RDATE PERIOD
+  values are parsed by calsync). `ics.SeriesKey` matches EXDATEs and
+  overrides to instances; `gcal` renders the EXDATE line from it.
 - `internal/gcal` - Calendar API client: calendars, import, tagged listing,
   delete. Every request waits on the shared `rate.Limiter` (`throttle`
   transport); a rate-limited call backs off until the context deadline or
@@ -24,12 +28,22 @@ sync when behaviour, options or deployment change.
   `originalStartTime` rendering and the iCalUID hash
   (`gcal.Target.ICalUID`, over mapping ID and feed UID): copies are imported
   and matched by the hash. Only the UID guard looks up the feed UID.
-- `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger`,
-  `SyncMapping`, `Delete`. Sync semantics live here, not in `rest`.
+- `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger` (with
+  a rerun mark for a trigger during the mapping's own sync), `SyncMapping`,
+  `Delete`, and the filters: `filterEvents` (`filter.go`), `Week` and
+  `Preview` (`events.go`). Sync semantics live here, not in `rest`.
   `Config.newCalendar` is the one place that builds a Calendar client,
   with `Config.Limiter`; `Syncer.Calendar` loads the user and calls it.
+- `internal/filter` - rules (`Rule`, `Condition`), hides (`Hide`) and
+  `Set` with `Validate` and `Fingerprint`. Pure evaluation over one
+  `ics.Event`, no time zones. Stored in `filter_rules` and `event_hides`.
 - `internal/rest` - web UI (Go templates, vendored htmx and Geist font in
-  `web/`), Google sign-in, session and CSRF, mapping handlers.
+  `web/`), Google sign-in, session and CSRF, mapping handlers, and the
+  filters page and hides (`filters.go`, `filters.html`), the week grid
+  layout (`week.go`) and the rule builder (`rules.go`, `rule.html`). Rule
+  builder inputs are indexed `cond-N-field/op/value/unit` (`condName`);
+  a successful save answers `HX-Redirect`,
+  with `?busy=1` when `Trigger` returns false.
 - `internal/redact` - `redact.Secret` for every secret and every ICS URL.
 - `internal/allowlist` - `allowlist.Emails`, the `ALLOWED_EMAILS` match shared
   by sign-in and sync.
@@ -50,6 +64,12 @@ sync when behaviour, options or deployment change.
   mapping ID with the feed UID. A change to it needs a migration that
   clears the feed state, like `0003` (`docs/design.md`, "Import by
   iCalUID").
+- `mirror.filterEvents` is the only place that decides which events are
+  hidden. Sync imports its output and `Week` runs it, so the week view
+  shows what sync imports. `Preview` only matches one unsaved rule.
+- The week view code (`events`, `Week`, `Preview`) never takes `Syncer.mu`
+  and never writes events. Its feed cache has its own mutex, never held
+  during a fetch.
 - A parse failure must fail the whole feed: skipping an event deletes its
   copy.
 - Do not add a field calsync does not import (`DTSTAMP`, attendees) to

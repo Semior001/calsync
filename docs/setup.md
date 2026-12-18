@@ -119,6 +119,20 @@ The version with migration `0003` imports events under a hashed UID (see
   the feed changes again. To replace them now, delete the mapping and add
   it again.
 
+## Event filters
+
+Migration `0004` adds the filter tables and the `filters_hash` column. It
+runs at start, like every migration. No operator action is needed.
+
+- Mappings without filters sync as before, with their `304` and hash skips.
+- A rule or hide change imports the whole feed of its mapping once on the
+  next sync. A large feed costs hundreds of Calendar API calls then.
+- That sync also brings back events deleted by hand in Google.
+- An invalid stored rule fails the sync of its mapping before the fetch.
+  The row shows the error with the rule ID. Fix or delete the rule on the
+  filters page.
+- The filters page fetches the feed live and caches it for 5 minutes.
+
 ## Updater entry
 
 The `images` workflow builds every push to `main` and then calls

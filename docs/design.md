@@ -2,7 +2,8 @@
 
 calsync copies ICS feeds into native Google calendars. This document lists
 the sync rules and why they are so. The code is in `internal/mirror` (sync),
-`internal/ics` (fetch and parse) and `internal/gcal` (Calendar API).
+`internal/ics` (fetch and parse), `internal/gcal` (Calendar API) and
+`internal/filter` (event filters).
 
 ## Parts
 
@@ -36,8 +37,10 @@ the sync rules and why they are so. The code is in `internal/mirror` (sync),
   fit.
 - "Sync now" goes through a queue of 16. When it is full, the row shows
   "busy, try again" and nothing is queued. A mapping already queued is not
-  queued again. A new mapping that finds the queue full syncs on the next
-  tick.
+  queued again: its sync has not loaded the filters yet. A trigger during a
+  running triggered sync of the same mapping runs it once more after it
+  ends, without a queue slot (see "Filters"). A new mapping that finds the
+  queue full syncs on the next tick.
 - Mappings of an owner not in `ALLOWED_EMAILS` are not synced.
 - The sync package is `internal/mirror`, not `internal/sync`, so it does not
   shadow the standard library `sync`.
@@ -121,17 +124,22 @@ calsync apart from events it did not create:
 
 For each mapping:
 
-1. Reload the mapping. A mapping deleted meanwhile is skipped.
+1. Reload the mapping. A mapping deleted meanwhile is skipped. Load its
+   rules and hides, validate the rules and compute the filter fingerprint.
+   An invalid rule fails the sync here, before any Google call or fetch.
 2. Refresh the owner's access token, build a Calendar client and read the
    calendar time zone.
 3. Fetch the feed with the stored `ETag` and `Last-Modified`. A `304` ends
-   the sync as a success.
+   the sync as a success. When the fingerprint differs from the stored one,
+   the fetch sends no validators.
 4. Parse the feed, then compare the hash of the parsed events with the
-   stored hash. Equal ends the sync as a success.
+   stored hash. Equal ends the sync as a success, unless the fingerprint
+   differs from the stored one.
 5. List the tagged events. Zero parsed events while tagged events exist is
-   an error (see "Empty feed").
+   an error (see "Empty feed"). The check uses the parsed feed before the
+   filters.
 6. Drop cancelled masters. Turn each cancelled override into an EXDATE of
-   its master.
+   its master. Then apply the filters (see "Filters").
 7. Clear the stored `ETag`, `Last-Modified` and hash. Build the live set of
    (hashed UID, RECURRENCE-ID) pairs.
 8. Delete each series that lost an override (see "Override reset").
@@ -139,9 +147,10 @@ For each mapping:
    are skipped (see "Rejected events" for events Google refuses).
 10. Delete tagged events whose `iCalUID` is not the hashed UID of a feed
     event.
-11. Store `ETag`, `Last-Modified`, hash, sync time and the note of skipped
-    events, and clear `last_error`. A sync that ends at step 3 or 4 keeps
-    the stored note, since the applied feed is the same.
+11. Store `ETag`, `Last-Modified`, hash, filter fingerprint, sync time and
+    the note of skipped events, and clear `last_error`. A sync that ends at
+    step 3 or 4 keeps the stored note, since the applied feed is the same.
+    It still stores the fingerprint it computed.
 
 The note is kept in its own `note` column, apart from `last_error`. The
 row shows the error when there is one, else the note. A failed sync does
@@ -200,6 +209,15 @@ step 10 deletes the copies with the feed UID. Clearing only the hash is not
 enough: a feed that answers `304` ends the sync at step 3, before the hash
 check.
 
+The filters are not in the hash, since they are not feed content.
+`filters_hash` stores the fingerprint of the filters the last successful
+sync applied. When the current fingerprint differs, the sync fetches
+without validators and skips the hash check (see "Filters"). No rules and
+no hides give the fingerprint `''`, so a mapping without filters keeps its
+`304` and hash skips. The price of a filter change: the next sync imports
+the whole feed again, hundreds of calls for a large feed. It also brings
+back events deleted by hand in Google.
+
 An event with a year outside 0-9999 cannot be hashed. The whole feed then
 fails at the hash step on every tick, and nothing is deleted.
 
@@ -229,6 +247,142 @@ When a feed removes an override, the instance must go back to the series
 rule. Re-importing the master keeps its existing exceptions, so the old
 override would stay. calsync deletes such a series, master and exceptions,
 and imports it again in the same sync.
+
+## Filters
+
+A user can keep events of a feed out of its calendar. A hidden event is not
+imported. A copy made before the hide is deleted by step 10, as for an
+event removed from the feed. Each mapping has two kinds of filters:
+
+- Rules: a name, an enabled flag, a match mode `all` or `any`, and a flat
+  list of conditions. An event is hidden when an enabled rule matches it.
+  Conditions test the title (contains, does not contain, case-insensitive),
+  free or busy, timed or all-day, the length in minutes, and whether the
+  event repeats. An override counts as repeating. An empty title value
+  never matches. A rule with no conditions is invalid, since under `all` it
+  would hide every event.
+- Hides: the user picks events in the week view and hides one occurrence or
+  a whole series. A hide is (UID, key). The key `''` hides a series or a
+  single event. Otherwise the key is the occurrence key. Unhide deletes the
+  hide.
+
+`internal/filter` evaluates rules over one `ics.Event`, validates them and
+computes the fingerprint. It knows no time zones; keys are opaque strings
+there. Rules and hides are in `filter_rules` and `event_hides`. Both cascade
+when the mapping is deleted.
+
+### Occurrence key
+
+The key of an occurrence is `gcal.OriginalStart` of its original start
+(RECURRENCE-ID) in the calendar zone. It is a date for an all-day series and
+an RFC 3339 UTC instant for a timed one. It is never the displayed start of
+a moved override. A non-recurring event always has the key `''`.
+
+### Filter step
+
+`filterEvents` in `internal/mirror` is the only place that decides what is
+hidden. It runs right after the cancelled events are split off. Sync
+imports its output and the week view runs it too, so the week view shows
+what sync imports.
+
+- A hidden master, by a rule or a series hide, takes all its overrides with
+  it.
+- A hidden override, by a rule or an occurrence hide, becomes an EXDATE of
+  its master, like a cancelled override. The override reset then deletes
+  the series and imports it again.
+- An occurrence hide with no override in the feed adds an EXDATE to the
+  master. It is skipped when the master already excludes that instance,
+  so no EXDATE is added twice. Each existing EXDATE is compared the way the
+  import renders it (`ics.SeriesKey`): a date on a timed series means the
+  series' time of day; a timed value on an all-day series means its date in
+  its own zone, or the calendar zone for a floating value.
+- An occurrence hide on a master without RRULE is ignored, for example a
+  stale hide after a series became a single event. Google rejects an
+  EXDATE without RRULE. A key that is neither a date nor RFC 3339 is
+  ignored too.
+- A user's hide wins over a rule as the reason, so the user can always find
+  and remove the hide.
+- No enabled rules and no hides return the feed untouched.
+
+The empty-feed guard checks the feed before the filters. A rule that hides
+every event therefore still deletes the copies.
+
+### Filter fingerprint
+
+The fingerprint is a sha256 over the match mode and conditions of each
+enabled rule and over each hide, in a fixed order. Rule names, IDs and
+disabled rules are left out: a rename or a toggle of a rule that is
+already off changes nothing in Google. It must not cost a full re-import.
+
+A filter write does not clear the feed state. A running sync would write
+its old `ETag` and hash back after the clear, and the change would be lost
+until the feed changes. The sync instead stores the fingerprint it used. A
+write during a sync always differs from it, so the next sync applies the
+write, also when the feed answers `304`. Rule and hide writes are plain
+statements with no tie to the feed state.
+
+A server can answer `304` to the fetch without validators. Nothing is
+filtered then, so the sync keeps the old fingerprint and the next sync
+tries again.
+
+The enable checkbox writes only the enabled flag, and a rule save writes
+only name, match and conditions. A toggle in one tab and an edit in
+another do not undo each other.
+
+Sync validates the stored rules, enabled or not, before the Calendar client
+and the fetch. An invalid rule (unknown field or operator, bad value) fails
+the sync with an error that names the rule. Nothing is fetched, reset or
+deleted.
+
+### Saves and "Sync now"
+
+A rule or hide save applies at once and triggers a sync. When the queue is
+full, the page shows "busy, try again"; the fingerprint applies the change
+on the next tick anyway. A second hide a few seconds after the first must
+not wait for the tick. So a trigger while the triggered sync of the same
+mapping runs sets a rerun mark. After the sync, the loop runs it once more
+and keeps the row pending meanwhile. The rerun does not use a queue slot:
+the loop is the only reader of the queue, so a send from it could
+deadlock on a full queue. A delete drops the mark; a rerun after it finds
+no mapping and does nothing.
+
+### Week view and preview
+
+The filters page shows one week of the feed. Each occurrence has a status:
+`shown`, `manual` (hidden by the user) or `rule` (with the rule name).
+Occurrences hidden by a rule cannot be selected. `Week` expands the feed
+without the EXDATEs that occurrence hides added, so a hidden occurrence
+still shows with "Show hidden events" on and can be unhidden. Each rule
+shows how many occurrences of the week it matches, enabled or not, also
+when another rule hides them.
+
+`shown` means "not hidden by calsync". An event that the UID guard skips or
+Google rejects also shows as `shown`.
+
+The rule builder previews an unsaved rule: "Hides N of M events in the next
+7 days". N counts the instances the rule matches, also when other filters
+hide them. M counts all instances.
+
+- The week view fetches the feed live, without validators. It caches the
+  parsed feed and the calendar time zone in memory for 5 minutes per
+  mapping. The cache has its own mutex. It guards only the map and is
+  never held during a fetch, so one slow feed does not block other pages.
+  Each insert drops expired entries, so an entry of a deleted mapping does
+  not live on.
+- The week view and the preview never take the sync mutex and never write
+  events. They read the calendar time zone from Google only. So a filters
+  page never waits behind a sync.
+- The current week of the week view is the Monday of today in the calendar
+  zone; `Week` picks it when the page has no week param. The preview
+  takes "today" as the UTC date: the web layer does not know the calendar
+  zone. Its window is 7 days from today's UTC midnight.
+- The week view and the preview read EXDATEs and RECURRENCE-IDs with
+  `ics.SeriesKey`, the function the EXDATE line of an import is rendered
+  from.
+- Timed events that overlap in a day share its width side by side, so
+  each can be selected.
+- The week view does not validate the rules. An invalid condition never
+  matches, and a failed page would block the fix of the rule.
 
 ## Empty feed
 
@@ -362,6 +516,7 @@ against the real API. Each one has a fallback:
 | importing a UID again after it was deleted brings it back | import with a bumped SEQUENCE |
 | `privateExtendedProperty` filtering works on imported events | list all events and filter in calsync |
 | `events.list` with `singleEvents=false` returns tagged exceptions as separate items with `recurringEventId` | list with `singleEvents=true` per tagged UID |
+| importing a master again with an EXDATE added or removed, and no override for it, removes or restores that instance | delete the series and import it again, like the override reset |
 | a rate-limited call answers 429, or 403 with `errors[].reason` `rateLimitExceeded` or `userRateLimitExceeded` | retry every 403 with a reason ending in `RateLimitExceeded` |
 
 The fake also models Google's event ID rule. Real data confirms this rule,

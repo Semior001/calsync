@@ -49,6 +49,25 @@ error.
 the feed and deletes every event calsync imported for it. A button shows a
 spinner and is disabled while its request runs.
 
+### Filters
+
+"Filters" on a feed row opens the filters of the feed. A badge on the
+button counts its rules.
+
+- The week view shows the feed one week at a time. Select events, then
+  "Hide" hides one occurrence, "Hide whole series" hides every occurrence,
+  and "Unhide" brings them back. "Show hidden events" shows or hides the
+  hidden ones in the view.
+- "Add rule" opens the rule builder. A rule hides every event that matches
+  its conditions: title contains or does not contain a text, shown as free
+  or busy, timed or all-day, length at least or at most, repeats or not.
+  "all" or "any" sets how the conditions combine. The preview shows what
+  the rule hides in the next 7 days.
+- The checkbox of a rule turns it on or off.
+
+A save applies at once and starts a sync. "busy, try again" means the sync
+queue was full: the change applies on the next scheduled sync.
+
 ## What calsync changes in your calendars
 
 - calsync tags each event it imports. It changes and deletes only events
@@ -59,6 +78,12 @@ spinner and is disabled while its request runs.
 - An empty feed deletes nothing. When a feed that had events comes back
   empty, calsync shows an error and keeps the events. Delete the feed in
   calsync to remove them.
+- Hiding an event deletes its copy on the next sync. Unhiding it imports
+  it again.
+- A change to the rules or hides of a feed imports the whole feed again
+  once. This brings back copies you deleted by hand in Google.
+- An invalid rule stops the sync of its feed. The row then shows an error
+  with the ID of the rule.
 
 ## Run your own
 
