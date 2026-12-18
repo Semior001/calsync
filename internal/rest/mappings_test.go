@@ -521,6 +521,18 @@ func TestServer_StaticIndicatorScope(t *testing.T) {
 	assert.Contains(t, css, "button.htmx-request .spinner {")
 }
 
+func TestServer_StaticActionsAligned(t *testing.T) {
+	e := newEnv(t, "https://calsync.example.com")
+	resp := e.do(t, httptest.NewRequest(http.MethodGet, "/static/style.css", http.NoBody))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	css := body(t, resp)
+
+	// on the baseline the text-less icon button sits higher than "Sync now"
+	rule := regexp.MustCompile(`(?m)^\.actions button \{[^}]*\}`).FindString(css)
+	require.NotEmpty(t, rule)
+	assert.Contains(t, rule, "vertical-align: middle")
+}
+
 func TestServer_StaticTextContrast(t *testing.T) {
 	e := newEnv(t, "https://calsync.example.com")
 	resp := e.do(t, httptest.NewRequest(http.MethodGet, "/static/style.css", http.NoBody))

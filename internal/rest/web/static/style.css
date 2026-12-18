@@ -182,7 +182,9 @@ th { font-size: 13px; font-weight: 500; color: var(--muted); background: var(--g
 .last-sync { color: var(--muted); white-space: nowrap; }
 .last-sync[title] { cursor: help; }
 .actions { white-space: nowrap; text-align: right; }
-.actions button { height: var(--control-row); padding: 0 12px; }
+/* inline-flex buttons align on their text baseline; the icon button has no
+   text, so without this it sits higher than its neighbour */
+.actions button { height: var(--control-row); padding: 0 12px; vertical-align: middle; }
 .actions button.icon { padding: 0; }
 
 /* the connector shows the sync state: solid green synced, moving dashes
