@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/calendar/v3"
@@ -658,4 +659,56 @@ func TestFake_RejectsExpandedListing(t *testing.T) {
 	}
 	_, err := c.Tagged(t.Context(), "feed", "m1")
 	require.NoError(t, err, "calsync lists with singleEvents=false and showDeleted=false")
+}
+
+func TestFake_EventIDs(t *testing.T) {
+	srv := gcaltest.NewServer(t, 0)
+	srv.AddCalendar(calendar.CalendarListEntry{Id: "feed", AccessRole: "owner"})
+	c := newTestClient(t, srv)
+	tgt := Target{CalendarID: "feed", TimeZone: "UTC", MappingID: "m1"}
+
+	master := ics.Event{
+		UID: "ab", Status: "CONFIRMED",
+		Start:  ics.Time{Time: time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC), TZID: "UTC"},
+		End:    ics.Time{Time: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC), TZID: "UTC"},
+		RRules: []string{"RRULE:FREQ=WEEKLY;COUNT=4"},
+	}
+	timed := ics.Event{
+		UID: "ab", Status: "CONFIRMED",
+		Start:        ics.Time{Time: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC), TZID: "UTC"},
+		End:          ics.Time{Time: time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC), TZID: "UTC"},
+		RecurrenceID: &ics.Time{Time: time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC), TZID: "UTC"},
+	}
+	allDay := ics.Event{
+		UID: "ab", Status: "CONFIRMED",
+		Start:        ics.Time{Date: "2026-12-26"},
+		End:          ics.Time{Date: "2026-12-27"},
+		RecurrenceID: &ics.Time{Date: "2026-12-25"},
+	}
+	for _, ev := range []ics.Event{master, timed, allDay} {
+		require.NoError(t, c.Import(t.Context(), tgt, ev))
+	}
+
+	// base32hex of "ab" is "C5H0" without padding
+	events := srv.Events("feed")
+	require.Len(t, events, 3)
+	assert.Equal(t, "_c5h0", events[0].Id)
+	assert.Equal(t, "_c5h0_20261214T100000Z", events[1].Id)
+	assert.Equal(t, "_c5h0_20261225", events[2].Id)
+	assert.Equal(t, "_c5h0", events[1].RecurringEventId)
+
+	t.Run("added events keep unique evtN ids", func(t *testing.T) {
+		a := srv.AddEvent("feed", calendar.Event{ICalUID: "x"})
+		b := srv.AddEvent("feed", calendar.Event{ICalUID: "x"})
+		assert.Regexp(t, `^evt\d+$`, a)
+		assert.Regexp(t, `^evt\d+$`, b)
+		assert.NotEqual(t, a, b)
+	})
+
+	t.Run("reimport after delete gives the same id", func(t *testing.T) {
+		require.NoError(t, c.Delete(t.Context(), "feed", "_c5h0"))
+		require.NoError(t, c.Import(t.Context(), tgt, master))
+		ids := lo.Map(srv.Events("feed"), func(e calendar.Event, _ int) string { return e.Id })
+		assert.Contains(t, ids, "_c5h0")
+	})
 }

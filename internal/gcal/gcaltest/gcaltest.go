@@ -3,6 +3,7 @@ package gcaltest
 
 import (
 	"bytes"
+	"encoding/base32"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -285,10 +286,10 @@ func (s *Server) importEvent(w http.ResponseWriter, r *http.Request) {
 		o, _ := originalStart(e.OriginalStartTime)
 		return e.ICalUID == req.ICalUID && o == orig
 	})
+	// Google keeps the ID of an event it upserts
 	switch idx {
 	case -1:
-		s.nextID++
-		req.Id = fmt.Sprintf("evt%d", s.nextID)
+		req.Id = eventID(req.ICalUID, orig)
 		s.events[calID] = append(events, &req)
 	default:
 		req.Id = events[idx].Id
@@ -355,6 +356,18 @@ func (s *Server) deleteEvent(w http.ResponseWriter, r *http.Request) {
 		return e.Id == id || e.RecurringEventId == id
 	})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// eventID derives an event ID from the iCalUID the way Google does, as seen
+// in real data: "_" + lowercase base32hex of the iCalUID for a master, plus
+// "_" + the original start (UTC instant or date) for an exception. orig is
+// the normalised originalStart, empty for a master.
+func eventID(iCalUID, orig string) string {
+	id := "_" + strings.ToLower(base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(iCalUID)))
+	if orig == "" {
+		return id
+	}
+	return id + "_" + strings.NewReplacer("-", "", ":", "").Replace(orig)
 }
 
 // matchesPrivate reports whether e has every "key=value" private property.
