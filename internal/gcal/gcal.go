@@ -192,9 +192,7 @@ func (c *Client) Import(ctx context.Context, t Target, ev ics.Event) error {
 	}
 
 	if ev.RecurrenceID != nil {
-		if ce.OriginalStartTime, err = originalStartTime(*ev.RecurrenceID, tz); err != nil {
-			return fmt.Errorf("original start: %w", err)
-		}
+		ce.OriginalStartTime = originalStartTime(*ev.RecurrenceID, tz, loc)
 	} else {
 		ce.Recurrence = append(ce.Recurrence, ev.RRules...)
 		if len(ev.ExDates) > 0 {
@@ -304,35 +302,27 @@ func eventTime(t ics.Time, tz string) *calendar.EventDateTime {
 // originalStartTime is the instance an override replaces, in the same form
 // as the master's start: a date for all-day series, an instant otherwise.
 // It is built from OriginalStart, so both always agree.
-func originalStartTime(rid ics.Time, tz string) (*calendar.EventDateTime, error) {
-	key, err := OriginalStart(rid, tz)
-	if err != nil {
-		return nil, err
-	}
+// The calendar zone is tz, resolved as loc.
+func originalStartTime(rid ics.Time, tz string, loc *time.Location) *calendar.EventDateTime {
+	key := OriginalStart(rid, loc)
 	switch {
 	case rid.Date != "":
-		return &calendar.EventDateTime{Date: key}, nil
+		return &calendar.EventDateTime{Date: key}
 	case rid.Floating:
-		return &calendar.EventDateTime{DateTime: key, TimeZone: tz}, nil
+		return &calendar.EventDateTime{DateTime: key, TimeZone: tz}
 	default:
-		return &calendar.EventDateTime{DateTime: key, TimeZone: rid.TZID}, nil
+		return &calendar.EventDateTime{DateTime: key, TimeZone: rid.TZID}
 	}
 }
 
 // OriginalStart is the Event.OriginalStart of the exception that an
-// override with RECURRENCE-ID rid becomes in a calendar with time zone tz.
-func OriginalStart(rid ics.Time, tz string) (string, error) {
+// override with RECURRENCE-ID rid becomes in a calendar whose time zone is
+// loc.
+func OriginalStart(rid ics.Time, loc *time.Location) string {
 	if rid.Date != "" {
-		return rid.Date, nil
+		return rid.Date
 	}
-	if !rid.Floating {
-		return rid.Time.UTC().Format(time.RFC3339), nil
-	}
-	_, loc, err := calendarZone(tz)
-	if err != nil {
-		return "", err
-	}
-	return instant(rid, loc).UTC().Format(time.RFC3339), nil
+	return rid.Instant(loc).UTC().Format(time.RFC3339)
 }
 
 // calendarZone returns the zone name and location for a calendar time zone.
@@ -405,34 +395,14 @@ func rateLimited(err error) bool {
 // exdate renders the EXDATE line of a series: dates for an all-day series,
 // UTC instants for a timed one, so the values match the series' instances.
 func exdate(start ics.Time, exdates []ics.Time, loc *time.Location) string {
-	if start.Date != "" {
-		return "EXDATE;VALUE=DATE:" + strings.Join(lo.Map(exdates, func(x ics.Time, _ int) string {
-			if x.Date != "" {
-				return strings.ReplaceAll(x.Date, "-", "")
-			}
-			return instant(x, loc).Format(ics.LayoutDate)
-		}), ",")
-	}
-
-	first := instant(start, loc)
-	return "EXDATE:" + strings.Join(lo.Map(exdates, func(x ics.Time, _ int) string {
-		at := instant(x, loc)
-		if x.Date != "" {
-			// a date excludes the instance starting at the series' time of day
-			d, err := time.Parse(time.DateOnly, x.Date)
-			if err == nil {
-				at = time.Date(d.Year(), d.Month(), d.Day(), first.Hour(), first.Minute(), first.Second(), 0, first.Location())
-			}
-		}
-		return at.UTC().Format(ics.LayoutUTC)
+	// a series key without "-" and ":" is the DATE or UTC DATE-TIME form
+	// of RFC 5545
+	strip := strings.NewReplacer("-", "", ":", "")
+	values := strings.Join(lo.Map(exdates, func(x ics.Time, _ int) string {
+		return strip.Replace(ics.SeriesKey(start, x, loc))
 	}), ",")
-}
-
-// instant resolves a timed value; a floating wall clock is read in loc.
-func instant(t ics.Time, loc *time.Location) time.Time {
-	if !t.Floating {
-		return t.Time
+	if start.Date != "" {
+		return "EXDATE;VALUE=DATE:" + values
 	}
-	w := t.Time
-	return time.Date(w.Year(), w.Month(), w.Day(), w.Hour(), w.Minute(), w.Second(), 0, loc)
+	return "EXDATE:" + values
 }

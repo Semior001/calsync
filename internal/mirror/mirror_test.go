@@ -3,6 +3,7 @@ package mirror
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"golang.org/x/time/rate"
 	"google.golang.org/api/calendar/v3"
 
+	"github.com/Semior001/calsync/internal/filter"
 	"github.com/Semior001/calsync/internal/gcal"
 	"github.com/Semior001/calsync/internal/gcal/gcaltest"
 	"github.com/Semior001/calsync/internal/ics"
@@ -45,6 +47,7 @@ type feedServer struct {
 	lastModified string
 	status       int // overrides the response status when set
 	notModified  int // 304 answers sent so far
+	requests     int // requests answered so far
 
 	// when set, a request signals entered and waits for release
 	entered, release chan struct{}
@@ -54,8 +57,11 @@ type feedServer struct {
 func (f *feedServer) hold() (entered <-chan struct{}, release func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.entered, f.release = make(chan struct{}, 1), make(chan struct{})
-	return f.entered, sync.OnceFunc(func() { close(f.release) })
+	// the release func closes its own channel, so a later hold does not
+	// redirect it
+	rel := make(chan struct{})
+	f.entered, f.release = make(chan struct{}, 1), rel
+	return f.entered, sync.OnceFunc(func() { close(rel) })
 }
 
 func (f *feedServer) set(body, etag string) {
@@ -69,6 +75,12 @@ func (f *feedServer) setLastModified(body, lastModified string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.body, f.etag, f.lastModified, f.status = body, "", lastModified, 0
+}
+
+func (f *feedServer) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.requests
 }
 
 func (f *feedServer) notModifiedCount() int {
@@ -105,6 +117,7 @@ type env struct {
 	token  *tokenServer
 	syncer *Syncer
 	m      store.Mapping
+	dbPath string
 }
 
 func newEnv(t *testing.T) *env {
@@ -125,6 +138,7 @@ func newEnv(t *testing.T) *env {
 
 		feed.mu.Lock()
 		defer feed.mu.Unlock()
+		feed.requests++
 		if r.URL.Path != feedPath {
 			http.NotFound(w, r)
 			return
@@ -173,7 +187,8 @@ func newEnv(t *testing.T) *env {
 	cal := gcaltest.NewServer(t, 0)
 	cal.AddCalendar(calendar.CalendarListEntry{Id: calID, Summary: "Feed", AccessRole: "owner", TimeZone: "Europe/Berlin"})
 
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "calsync.db"))
+	dbPath := filepath.Join(t.TempDir(), "calsync.db")
+	st, err := store.Open(t.Context(), dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	require.NoError(t, st.UpsertUser(t.Context(), email, refreshToken))
@@ -193,7 +208,7 @@ func newEnv(t *testing.T) *env {
 		Limiter:      rate.NewLimiter(rate.Inf, 1),
 		Allowed:      []string{email},
 	})
-	return &env{store: st, cal: cal, feed: feed, token: tok, syncer: s, m: m}
+	return &env{store: st, cal: cal, feed: feed, token: tok, syncer: s, m: m, dbPath: dbPath}
 }
 
 // sync syncs the mapping and returns its stored state.
@@ -1346,7 +1361,9 @@ func TestTarget_ListTagged(t *testing.T) {
 		t.Helper()
 		gc, err := e.syncer.Calendar(t.Context(), email)
 		require.NoError(t, err)
-		return target{gc: gc, Target: gcal.Target{CalendarID: calID, TimeZone: "Europe/Berlin", MappingID: e.m.ID}}
+		loc, err := time.LoadLocation("Europe/Berlin")
+		require.NoError(t, err)
+		return target{gc: gc, loc: loc, Target: gcal.Target{CalendarID: calID, TimeZone: "Europe/Berlin", MappingID: e.m.ID}}
 	}
 
 	t.Run("empty feed with tagged events", func(t *testing.T) {
@@ -1396,4 +1413,399 @@ func TestNotes(t *testing.T) {
 			assert.Equal(t, tt.want, notes(tt.skipped, tt.rejected))
 		})
 	}
+}
+
+// hide stores a manual hide of the env's mapping.
+func (e *env) hide(t *testing.T, uid, key string) {
+	t.Helper()
+	require.NoError(t, e.store.Hide(t.Context(), e.m.ID, filter.Hide{UID: uid, Key: key}))
+}
+
+// addRule stores an enabled rule of the env's mapping matching all conds.
+func (e *env) addRule(t *testing.T, conds ...filter.Condition) filter.Rule {
+	t.Helper()
+	r, err := e.store.SaveRule(t.Context(), filter.Rule{MappingID: e.m.ID, Name: "rule", Enabled: true,
+		Match: filter.MatchAll, Conditions: conds})
+	require.NoError(t, err)
+	return r
+}
+
+// importCalls counts the import requests so far.
+func (e *env) importCalls() int {
+	return lo.Count(e.cal.Calls(), "POST /calendar/v3/calendars/"+calID+"/events/import")
+}
+
+func TestSyncer_SyncMapping_Filters(t *testing.T) {
+	timed := filter.Condition{Field: filter.FieldKind, Op: filter.OpIs, Value: filter.KindTimed}
+
+	t.Run("hidden single event not imported and its copy deleted", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		e.sync(t)
+		require.Len(t, e.copies("b@test"), 1)
+
+		e.hide(t, "b@test", "")
+		m := e.sync(t)
+		assert.Empty(t, m.LastError)
+		assert.Empty(t, e.copies("b@test"))
+		assert.Len(t, e.copies("a@test"), 1)
+		assert.NotEmpty(t, m.FiltersHash)
+	})
+
+	t.Run("hidden series drops the master and its overrides", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
+		e.sync(t)
+		require.Len(t, e.copies("series@test"), 2)
+
+		e.hide(t, "series@test", "")
+		e.sync(t)
+		assert.Empty(t, e.copies("series@test"))
+		assert.Len(t, e.copies("a@test"), 1)
+	})
+
+	t.Run("occurrence hide adds an exdate", func(t *testing.T) {
+		e := newEnv(t)
+		e.hide(t, "series@test", "2026-12-21T09:00:00Z")
+		e.feed.set(vcal(series), "")
+		e.sync(t)
+
+		copies := e.copies("series@test")
+		require.Len(t, copies, 1)
+		assert.Equal(t, []string{"RRULE:FREQ=WEEKLY;COUNT=4", "EXDATE:20261221T090000Z"}, copies[0].Recurrence)
+	})
+
+	t.Run("occurrence hide of an override deletes it and resets the series", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(series, seriesOverride), "")
+		e.sync(t)
+		require.Len(t, e.copies("series@test"), 2)
+
+		e.hide(t, "series@test", "2026-12-14T09:00:00Z")
+		e.sync(t)
+		copies := e.copies("series@test")
+		require.Len(t, copies, 1)
+		assert.Equal(t, []string{"RRULE:FREQ=WEEKLY;COUNT=4", "EXDATE:20261214T090000Z"}, copies[0].Recurrence)
+	})
+
+	t.Run("rule hiding everything deletes all copies", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
+		e.sync(t)
+		require.Len(t, e.events(), 3)
+
+		e.addRule(t, timed)
+		m := e.sync(t)
+		assert.Empty(t, m.LastError, "the empty-feed guard checks the unfiltered feed")
+		assert.Empty(t, e.events())
+	})
+
+	t.Run("unhide re-imports", func(t *testing.T) {
+		e := newEnv(t)
+		e.hide(t, "a@test", "")
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		require.Empty(t, e.copies("a@test"))
+
+		require.NoError(t, e.store.Unhide(t.Context(), e.m.ID, filter.Hide{UID: "a@test", Key: ""}))
+		m := e.sync(t)
+		assert.Len(t, e.copies("a@test"), 1)
+		assert.Empty(t, m.FiltersHash, "no filters left")
+	})
+
+	t.Run("hide changed between syncs applies while the feed answers 304", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("b@test")), `"v1"`)
+		e.sync(t)
+
+		e.hide(t, "b@test", "")
+		m := e.sync(t)
+		assert.Zero(t, e.feed.notModifiedCount(), "fetched without validators")
+		assert.Empty(t, e.copies("b@test"))
+		assert.Equal(t, `"v1"`, m.ETag)
+
+		calls := e.eventCalls()
+		m2 := e.sync(t)
+		assert.Equal(t, 1, e.feed.notModifiedCount(), "filters applied, validators sent again")
+		assert.Equal(t, calls, e.eventCalls())
+		assert.Equal(t, m.FiltersHash, m2.FiltersHash)
+	})
+
+	t.Run("rule added and disabled between syncs applies while the feed answers 304", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("b@test")), `"v1"`)
+		e.sync(t)
+
+		r := e.addRule(t, filter.Condition{Field: filter.FieldTitle, Op: filter.OpContains, Value: "b@"})
+		m := e.sync(t)
+		assert.Zero(t, e.feed.notModifiedCount(), "fetched without validators")
+		assert.Empty(t, e.copies("b@test"))
+		assert.NotEmpty(t, m.FiltersHash)
+
+		require.NoError(t, e.store.SetRuleEnabled(t.Context(), e.m.ID, r.ID, false))
+		m = e.sync(t)
+		assert.Zero(t, e.feed.notModifiedCount(), "fetched without validators again")
+		assert.Len(t, e.copies("b@test"), 1)
+		assert.Empty(t, m.FiltersHash, "a disabled rule is no filter")
+
+		e.sync(t)
+		assert.Equal(t, 1, e.feed.notModifiedCount(), "back to the 304 skip")
+	})
+
+	t.Run("304 to a refilter fetch keeps the old fingerprint", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("b@test")), `"v1"`)
+		e.sync(t)
+
+		e.hide(t, "b@test", "")
+		e.feed.fail(http.StatusNotModified) // a server that ignores the missing validators
+		m := e.sync(t)
+		assert.Empty(t, m.LastError)
+		assert.Empty(t, m.FiltersHash, "nothing was filtered")
+		require.Len(t, e.copies("b@test"), 1)
+
+		e.feed.set(vcal(single("a@test"), single("b@test")), `"v1"`)
+		m = e.sync(t)
+		assert.NotEmpty(t, m.FiltersHash)
+		assert.Empty(t, e.copies("b@test"), "applied by the next sync")
+	})
+
+	t.Run("hide written during a sync is applied by the next sync", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("b@test")), `"v1"`)
+		entered, release := e.feed.hold()
+		t.Cleanup(release)
+
+		synced := make(chan error, 1)
+		go func() { synced <- e.syncer.SyncMapping(t.Context(), e.m.ID) }()
+		<-entered
+		e.hide(t, "b@test", "")
+		release()
+		require.NoError(t, <-synced)
+		m := e.mapping(t, e.m.ID)
+		assert.Empty(t, m.FiltersHash, "the running sync used the filters it loaded")
+		require.Len(t, e.copies("b@test"), 1)
+
+		e.sync(t)
+		assert.Empty(t, e.copies("b@test"))
+	})
+
+	t.Run("invalid rule errors before any fetch", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		r := e.addRule(t, filter.Condition{Field: "size", Op: filter.OpIs, Value: "red"})
+
+		m := e.sync(t)
+		assert.Equal(t, `validate filters: rule `+r.ID+`: condition 0: unknown field "size"`, m.LastError)
+		assert.Zero(t, e.feed.requestCount())
+		assert.Empty(t, e.cal.Calls())
+		assert.True(t, m.LastSync.IsZero())
+	})
+
+	t.Run("store errors on loading the filters", func(t *testing.T) {
+		for table, want := range map[string]string{"filter_rules": "load rules: ", "event_hides": "load hides: "} {
+			t.Run(table, func(t *testing.T) {
+				e := newEnv(t)
+				e.feed.set(vcal(single("a@test")), "")
+				db, err := sql.Open("sqlite", e.dbPath)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = db.Close() })
+				_, err = db.ExecContext(t.Context(), `ALTER TABLE `+table+` RENAME TO broken`)
+				require.NoError(t, err)
+
+				m := e.sync(t)
+				assert.True(t, strings.HasPrefix(m.LastError, want), m.LastError)
+				assert.Zero(t, e.feed.requestCount())
+			})
+		}
+	})
+
+	t.Run("unknown calendar zone fails the sync", func(t *testing.T) {
+		e := newEnv(t)
+		e.cal.AddCalendar(calendar.CalendarListEntry{Id: "bad-tz", Summary: "Bad", AccessRole: "owner", TimeZone: "Nowhere/Land"})
+		m, err := e.store.CreateMapping(t.Context(), store.Mapping{UserEmail: email,
+			ICSURL: redact.Secret(e.feed.URL + feedPath), CalendarID: "bad-tz", CalendarName: "Bad"})
+		require.NoError(t, err)
+		e.feed.set(vcal(vevent("UID:f@test", "DTSTART:20261207T100000", "DTEND:20261207T110000",
+			"RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Float"),
+			vevent("UID:f@test", "RECURRENCE-ID:20261214T100000", "DTSTART:20261214T120000",
+				"DTEND:20261214T130000", "SUMMARY:Moved")), "")
+		require.NoError(t, e.store.Hide(t.Context(), m.ID, filter.Hide{UID: "f@test", Key: "2026-12-21T09:00:00Z"}))
+
+		require.NoError(t, e.syncer.SyncMapping(t.Context(), m.ID))
+		got := e.mapping(t, m.ID)
+		assert.True(t, strings.HasPrefix(got.LastError, `load calendar time zone "Nowhere/Land": `), got.LastError)
+		assert.Empty(t, e.cal.Events("bad-tz"))
+	})
+
+	t.Run("no filters keep the 304 skip", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		e.sync(t)
+		calls := e.eventCalls()
+
+		m := e.sync(t)
+		assert.Equal(t, 1, e.feed.notModifiedCount())
+		assert.Equal(t, calls, e.eventCalls())
+		assert.Empty(t, m.FiltersHash)
+	})
+
+	for _, etag := range []string{`"v1"`, ""} {
+		t.Run(fmt.Sprintf("unchanged feed with filters imports nothing again, etag %q", etag), func(t *testing.T) {
+			e := newEnv(t)
+			e.addRule(t, filter.Condition{Field: filter.FieldTitle, Op: filter.OpContains, Value: "b@"})
+			e.hide(t, "series@test", "2026-12-21T09:00:00Z")
+			e.feed.set(vcal(single("a@test"), single("b@test"), series), etag)
+			first := e.sync(t)
+			require.Empty(t, first.LastError)
+			require.NotEmpty(t, first.FiltersHash)
+			require.Empty(t, e.copies("b@test"))
+			imports := e.importCalls()
+			require.Positive(t, imports)
+
+			m := e.sync(t)
+			assert.Equal(t, imports, e.importCalls(), "no import on the second sync")
+			assert.Equal(t, first.FiltersHash, m.FiltersHash)
+			if etag != "" {
+				assert.Equal(t, 1, e.feed.notModifiedCount())
+			}
+		})
+	}
+}
+
+func TestSyncer_Trigger_Rerun(t *testing.T) {
+	const wait, tick = 5 * time.Second, 10 * time.Millisecond
+
+	// recv waits for a held feed request, so a regression fails instead of
+	// hanging until the package timeout
+	recv := func(t *testing.T, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(wait):
+			t.Fatal("no feed request")
+		}
+	}
+	// start runs the loop after its initial sync of a@test and b@test, and
+	// holds the feed, so the next sync blocks in its fetch
+	start := func(t *testing.T) (e *env, entered <-chan struct{}, release func()) {
+		t.Helper()
+		e = newEnv(t)
+		e.syncer.Interval = time.Hour
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		e.run(t)
+		require.Eventually(t, func() bool { return !e.mapping(t, e.m.ID).LastSync.IsZero() }, wait, tick, "initial sync")
+		entered, release = e.feed.hold()
+		t.Cleanup(release)
+		return e, entered, release
+	}
+
+	t.Run("hide during a triggered sync is applied by one rerun", func(t *testing.T) {
+		e, entered, release := start(t)
+		before := e.feed.requestCount()
+
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		recv(t, entered)
+		e.hide(t, "b@test", "")
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		require.True(t, e.syncer.Trigger(e.m.ID))
+
+		// the rerun blocks too, so Pending is seen between the two syncs
+		entered2, release2 := e.feed.hold()
+		t.Cleanup(release2)
+		release()
+		recv(t, entered2)
+		assert.True(t, e.syncer.Pending(e.m.ID), "pending across the rerun")
+		release2()
+
+		require.Eventually(t, func() bool { return !e.syncer.Pending(e.m.ID) }, wait, tick)
+		assert.Empty(t, e.copies("b@test"), "applied without a periodic tick")
+		assert.Len(t, e.copies("a@test"), 1)
+		assert.Equal(t, before+2, e.feed.requestCount(), "exactly one more sync")
+		require.Never(t, func() bool { return e.feed.requestCount() != before+2 }, 100*time.Millisecond, tick)
+	})
+
+	t.Run("trigger of a queued mapping asks for no rerun", func(t *testing.T) {
+		e, entered, release := start(t)
+		other := e.addMapping(t, email, "cal-2", feedPath)
+		before := e.feed.requestCount()
+
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		recv(t, entered) // the loop is busy, so other stays queued
+		require.True(t, e.syncer.Trigger(other.ID))
+		require.True(t, e.syncer.Trigger(other.ID))
+		release()
+
+		require.Eventually(t, func() bool { return !e.syncer.Pending(other.ID) }, wait, tick)
+		assert.Equal(t, before+2, e.feed.requestCount(), "one sync of each mapping")
+		require.Never(t, func() bool { return e.feed.requestCount() != before+2 }, 100*time.Millisecond, tick)
+	})
+
+	t.Run("trigger during a run returns true with a full queue", func(t *testing.T) {
+		e, entered, release := start(t)
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		recv(t, entered)
+		for i := range triggerQueue {
+			require.True(t, e.syncer.Trigger(fmt.Sprintf("m%d", i)))
+		}
+		require.False(t, e.syncer.Trigger("extra"), "queue is full")
+
+		assert.True(t, e.syncer.Trigger(e.m.ID))
+		assert.Len(t, e.syncer.trigger, triggerQueue, "no queue slot used")
+		release()
+		require.Eventually(t, func() bool { return !e.syncer.Pending(e.m.ID) }, wait, tick)
+	})
+
+	t.Run("delete after the rerun leaves no entry", func(t *testing.T) {
+		e, entered, release := start(t)
+		before := e.feed.requestCount()
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		recv(t, entered)
+		require.True(t, e.syncer.Trigger(e.m.ID), "rerun requested")
+
+		// the rerun holds the sync mutex in its fetch, so Delete runs after it
+		entered2, release2 := e.feed.hold()
+		t.Cleanup(release2)
+		release()
+		recv(t, entered2)
+		deleted := make(chan error, 1)
+		go func() { deleted <- e.syncer.Delete(t.Context(), e.m.ID) }()
+		release2()
+		require.NoError(t, <-deleted)
+
+		require.Eventually(t, func() bool {
+			e.syncer.pendingMu.Lock()
+			defer e.syncer.pendingMu.Unlock()
+			return len(e.syncer.pending) == 0
+		}, wait, tick)
+		assert.Equal(t, before+2, e.feed.requestCount(), "the sync and its rerun")
+		assert.Empty(t, e.events())
+		_, err := e.store.Mapping(t.Context(), e.m.ID)
+		require.ErrorIs(t, err, sql.ErrNoRows)
+	})
+
+	t.Run("cancel ends the reruns", func(t *testing.T) {
+		e := newEnv(t)
+		e.syncer.Interval = time.Hour
+		e.feed.set(vcal(single("a@test")), "")
+		cancel, done := e.run(t)
+		require.Eventually(t, func() bool { return !e.mapping(t, e.m.ID).LastSync.IsZero() }, wait, tick, "initial sync")
+		entered, release := e.feed.hold()
+		t.Cleanup(release)
+		before := e.feed.requestCount()
+
+		require.True(t, e.syncer.Trigger(e.m.ID))
+		recv(t, entered)
+		require.True(t, e.syncer.Trigger(e.m.ID), "rerun requested")
+		cancel()
+		release()
+
+		select {
+		case <-done:
+		case <-time.After(wait):
+			t.Fatal("run did not stop")
+		}
+		assert.False(t, e.syncer.Pending(e.m.ID), "the entry is dropped")
+		assert.Equal(t, before+1, e.feed.requestCount(), "no rerun after cancel")
+	})
 }

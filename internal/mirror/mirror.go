@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/Semior001/calsync/internal/allowlist"
+	"github.com/Semior001/calsync/internal/filter"
 	"github.com/Semior001/calsync/internal/gcal"
 	"github.com/Semior001/calsync/internal/ics"
 	"github.com/Semior001/calsync/internal/redact"
@@ -66,12 +68,23 @@ type Syncer struct {
 	trigger chan string // mapping IDs to sync now, read by Run
 
 	pendingMu sync.Mutex
-	pending   map[string]bool // mapping IDs waiting for a triggered sync
+	pending   map[string]triggerState // mapping IDs with a triggered sync queued or running
+
+	// feeds caches the parsed feed of each mapping for the week view; the
+	// mutex guards the map only, never a fetch
+	feedsMu sync.Mutex
+	feeds   map[string]cachedFeed
 }
+
+// triggerState is the progress of a triggered sync: queued until started; rerun
+// asks for one more sync after the running one, for a trigger that came
+// after the running sync loaded the filters.
+type triggerState struct{ started, rerun bool }
 
 // NewSyncer makes a Syncer.
 func NewSyncer(cfg Config) *Syncer {
-	return &Syncer{Config: cfg, trigger: make(chan string, triggerQueue), pending: map[string]bool{}}
+	return &Syncer{Config: cfg, trigger: make(chan string, triggerQueue), pending: map[string]triggerState{},
+		feeds: map[string]cachedFeed{}}
 }
 
 // Run syncs every mapping now and on each tick of Interval, and the
@@ -94,28 +107,34 @@ func (s *Syncer) Run(ctx context.Context) {
 }
 
 // Trigger queues mapping id for a sync and marks it pending. A mapping
-// already pending is not queued again, so its mark lasts until the queued
-// sync is done. It returns false, marking nothing, when the queue is full.
+// already queued is not queued again: that sync has not loaded its filters
+// yet. A mapping whose triggered sync runs gets one more sync after it,
+// without a queue slot. It returns false, marking nothing, when the queue
+// is full.
 func (s *Syncer) Trigger(id string) bool {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
-	if s.pending[id] {
+	if st, ok := s.pending[id]; ok {
+		if st.started {
+			s.pending[id] = triggerState{started: true, rerun: true}
+		}
 		return true
 	}
 	select {
 	case s.trigger <- id:
-		s.pending[id] = true
+		s.pending[id] = triggerState{}
 		return true
 	default:
 		return false
 	}
 }
 
-// Pending reports whether mapping id waits for a triggered sync.
+// Pending reports whether mapping id waits for a triggered sync or runs it.
 func (s *Syncer) Pending(id string) bool {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
-	return s.pending[id]
+	_, ok := s.pending[id]
+	return ok
 }
 
 // syncAll syncs every mapping; a failure of one mapping does not stop the
@@ -136,20 +155,35 @@ func (s *Syncer) syncAll(ctx context.Context) {
 	}
 }
 
-// syncTriggered syncs mapping id and clears its pending mark.
+// syncTriggered syncs mapping id, again while it is triggered during the
+// sync, then clears its pending mark. It runs on the Run goroutine, the
+// only reader of s.trigger, so a rerun is never queued: a blocking send
+// would deadlock on a full queue.
 func (s *Syncer) syncTriggered(ctx context.Context, id string) {
-	defer s.clearPending(id)
-
-	if err := s.SyncMapping(ctx, id); err != nil {
-		slog.ErrorContext(ctx, "sync triggered mapping", "mapping", id, "error", err)
-	}
-}
-
-// clearPending drops the pending mark of mapping id.
-func (s *Syncer) clearPending(id string) {
 	s.pendingMu.Lock()
-	defer s.pendingMu.Unlock()
-	delete(s.pending, id)
+	s.pending[id] = triggerState{started: true}
+	s.pendingMu.Unlock()
+
+	// rerun clears a rerun mark and reports it, or drops the entry
+	rerun := func() bool {
+		s.pendingMu.Lock()
+		defer s.pendingMu.Unlock()
+		if st, ok := s.pending[id]; ok && st.rerun && ctx.Err() == nil {
+			s.pending[id] = triggerState{started: true}
+			return true
+		}
+		delete(s.pending, id)
+		return false
+	}
+
+	for {
+		if err := s.SyncMapping(ctx, id); err != nil {
+			slog.ErrorContext(ctx, "sync triggered mapping", "mapping", id, "error", err)
+		}
+		if !rerun() {
+			return
+		}
+	}
 }
 
 // SyncMapping syncs mapping id. A failed sync is stored as the mapping's
@@ -231,12 +265,37 @@ func (s *Syncer) Delete(ctx context.Context, id string) error {
 		return fmt.Errorf("delete mapping: %w", err)
 	}
 
-	s.clearPending(id)
+	s.feedsMu.Lock()
+	delete(s.feeds, id)
+	s.feedsMu.Unlock()
+
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	delete(s.pending, id)
 	return nil
 }
 
-// sync copies the feed of m into its calendar and returns the state to store.
+// sync copies the feed of m, less the events its filters hide, into its
+// calendar and returns the state to store.
 func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, error) {
+	rules, err := s.Store.Rules(ctx, m.ID)
+	if err != nil {
+		return store.SyncState{}, fmt.Errorf("load rules: %w", err)
+	}
+	hides, err := s.Store.Hides(ctx, m.ID)
+	if err != nil {
+		return store.SyncState{}, fmt.Errorf("load hides: %w", err)
+	}
+	set := filter.Set{Rules: rules, Hides: hides}
+	if err = set.Validate(); err != nil {
+		return store.SyncState{}, fmt.Errorf("validate filters: %w", err)
+	}
+	// filters changed since the last sync apply to the whole feed, even an
+	// unchanged one; a write during this sync differs from fp, so the next
+	// sync applies it
+	fp := set.Fingerprint()
+	refilter := fp != m.FiltersHash
+
 	gc, err := s.Calendar(ctx, m.UserEmail)
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("calendar client: %w", err)
@@ -246,16 +305,29 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("calendar time zone: %w", err)
 	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return store.SyncState{}, fmt.Errorf("load calendar time zone %q: %w", tz, err)
+	}
 
-	feed, err := s.Fetcher.Fetch(ctx, m.ICSURL, m.ETag, m.LastModified)
+	etag, lastModified := m.ETag, m.LastModified
+	if refilter {
+		etag, lastModified = "", ""
+	}
+	feed, err := s.Fetcher.Fetch(ctx, m.ICSURL, etag, lastModified)
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("fetch feed: %w", err)
 	}
 
 	// an unchanged feed keeps the note of the sync that applied it
 	unchanged := store.SyncState{ETag: m.ETag, LastModified: m.LastModified, ContentHash: m.ContentHash,
-		LastSync: time.Now(), Note: m.Note}
+		LastSync: time.Now(), Note: m.Note, FiltersHash: fp}
 	if feed.NotModified {
+		// a 304 to a fetch without validators applied no filters: keep the
+		// old fingerprint, so the next sync tries again
+		if refilter {
+			unchanged.FiltersHash = m.FiltersHash
+		}
 		return unchanged, nil
 	}
 
@@ -268,12 +340,17 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("hash events: %w", err)
 	}
-	if hash == m.ContentHash {
+	if hash == m.ContentHash && !refilter {
 		unchanged.ETag, unchanged.LastModified = feed.ETag, feed.LastModified
 		return unchanged, nil
 	}
 
-	t := target{gc: gc, Target: gcal.Target{CalendarID: m.CalendarID, TimeZone: tz, MappingID: m.ID}}
+	masters, overrides := splitEvents(ctx, m.ID, events)
+	kept := filterEvents(masters, overrides, set, loc)
+
+	t := target{gc: gc, loc: loc, Target: gcal.Target{CalendarID: m.CalendarID, TimeZone: tz, MappingID: m.ID}}
+	// the guard checks the unfiltered feed: a rule hiding every event still
+	// deletes the copies
 	tagged, err := t.listTagged(ctx, events)
 	if err != nil {
 		return store.SyncState{}, err
@@ -286,13 +363,13 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 		return store.SyncState{}, fmt.Errorf("reset feed state: %w", err)
 	}
 
-	skipped, rejected, err := t.apply(ctx, events, tagged)
+	skipped, rejected, err := t.apply(ctx, kept.masters, kept.overrides, tagged)
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("apply events: %w", err)
 	}
 
 	return store.SyncState{ETag: feed.ETag, LastModified: feed.LastModified, ContentHash: hash, LastSync: time.Now(),
-		Note: notes(skipped, rejected)}, nil
+		Note: notes(skipped, rejected), FiltersHash: fp}, nil
 }
 
 // notes describes the feed events a sync skipped; empty when none were.
@@ -314,7 +391,8 @@ type instance struct{ uid, originalStart string }
 // target is the calendar a sync writes to, with the owner's client.
 type target struct {
 	gcal.Target
-	gc *gcal.Client
+	gc  *gcal.Client
+	loc *time.Location // of Target.TimeZone
 }
 
 // listTagged lists the events tagged with the mapping. It refuses parsed
@@ -333,22 +411,16 @@ func (t target) listTagged(ctx context.Context, events []ics.Event) ([]gcal.Even
 }
 
 // apply brings the tagged events of the mapping in line with the feed
-// events. It returns how many feed events the UID guard skipped and how
-// many Google rejected.
-func (t target) apply(ctx context.Context, events []ics.Event, tagged []gcal.Event) (skipped, rejected int, err error) {
-	masters, overrides := splitEvents(ctx, t.MappingID, events)
-
+// masters and overrides. It returns how many feed events the UID guard
+// skipped and how many Google rejected.
+func (t target) apply(ctx context.Context, masters, overrides []ics.Event, tagged []gcal.Event) (skipped, rejected int, err error) {
 	// keyed by the hashed UID, the one Google lists for our copies
 	live := make(map[instance]bool, len(masters)+len(overrides))
 	for _, ev := range masters {
 		live[instance{uid: t.ICalUID(ev.UID)}] = true
 	}
 	for _, ev := range overrides {
-		orig, err := gcal.OriginalStart(*ev.RecurrenceID, t.TimeZone)
-		if err != nil {
-			return 0, 0, fmt.Errorf("override %s: %w", ev.UID, err)
-		}
-		live[instance{uid: t.ICalUID(ev.UID), originalStart: orig}] = true
+		live[instance{uid: t.ICalUID(ev.UID), originalStart: gcal.OriginalStart(*ev.RecurrenceID, t.loc)}] = true
 	}
 
 	if err = t.resetSeries(ctx, live, tagged); err != nil {
@@ -455,7 +527,9 @@ func splitEvents(ctx context.Context, mappingID string, events []ics.Event) (mas
 		case len(masters[i].RRules) == 0:
 			slog.InfoContext(ctx, "override of a non-recurring master skipped", "mapping", mappingID, "uid", ev.UID)
 		case ev.Status == ics.StatusCancelled:
-			masters[i].ExDates = append(masters[i].ExDates, *ev.RecurrenceID)
+			// clipped, so the feed's slice is never written through: the
+			// week view splits a cached feed
+			masters[i].ExDates = append(slices.Clip(masters[i].ExDates), *ev.RecurrenceID)
 		default:
 			overrides = append(overrides, ev)
 		}

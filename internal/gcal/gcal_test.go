@@ -340,26 +340,19 @@ func TestOriginalStart(t *testing.T) {
 	tests := []struct {
 		name string
 		rid  ics.Time
-		tz   string
+		loc  *time.Location
 		want string
 	}{
-		{name: "date", rid: ics.Time{Date: "2026-12-25"}, tz: "Europe/Berlin", want: "2026-12-25"},
-		{name: "TZID", rid: ics.Time{Time: time.Date(2026, 12, 14, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"}, tz: "UTC", want: "2026-12-14T09:00:00Z"},
-		{name: "floating in calendar zone", rid: ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true}, tz: "Europe/Berlin", want: "2026-12-08T09:00:00Z"},
-		{name: "floating without calendar zone", rid: ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true}, want: "2026-12-08T10:00:00Z"},
+		{name: "date", rid: ics.Time{Date: "2026-12-25"}, loc: berlin, want: "2026-12-25"},
+		{name: "TZID", rid: ics.Time{Time: time.Date(2026, 12, 14, 10, 0, 0, 0, berlin), TZID: "Europe/Berlin"}, loc: time.UTC, want: "2026-12-14T09:00:00Z"},
+		{name: "floating in calendar zone", rid: ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true}, loc: berlin, want: "2026-12-08T09:00:00Z"},
+		{name: "floating in UTC", rid: ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true}, loc: time.UTC, want: "2026-12-08T10:00:00Z"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := OriginalStart(tt.rid, tt.tz)
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.want, OriginalStart(tt.rid, tt.loc))
 		})
 	}
-
-	t.Run("unknown calendar zone", func(t *testing.T) {
-		_, err := OriginalStart(ics.Time{Time: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Floating: true}, "Nowhere/Land")
-		require.ErrorContains(t, err, `load calendar time zone "Nowhere/Land"`)
-	})
 }
 
 func TestTarget_ICalUID(t *testing.T) {
