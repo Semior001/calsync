@@ -53,6 +53,7 @@ Every option is a flag of `calsync serve` and an environment variable.
 | `LISTEN` | `--listen` | `:8080` | address of the HTTP server |
 | `DB_PATH` | `--db-path` | `/data/calsync.db` | path of the SQLite database |
 | `SYNC_INTERVAL` | `--sync-interval` | `15m` | interval between syncs of all mappings, must be positive; a short interval is cheap for unchanged feeds, see "Feed state" in `docs/design.md` |
+| `GOOGLE_RATE` | `--google.rate` | `5` | Calendar API requests per second, must be positive; one limit shared by all users. The Cloud console quotas "Queries per minute" and "Queries per minute per user" are per minute: divide the lower one by 60 and keep a margin. A large first sync needs about calls / `GOOGLE_RATE` seconds; keep that under the 15-minute sync deadline: 800 calls at 1 per second do not fit |
 | `LOG_LEVEL` | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 
 `ALLOWED_EMAILS` is checked on every request and before every sync. When an
@@ -75,9 +76,10 @@ ones. To pin a version, use `vX.Y.Z`.
 1. Copy `docker-compose.yml` to the host, e.g. `/srv/calsync/`.
 2. Next to it, write `.env` with `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
    `URL`, `SESSION_SECRET` and `ALLOWED_EMAILS`. `.env.example` lists them.
-   Optional: `SYNC_INTERVAL`, `LOG_LEVEL`, and `CALSYNC_PORT`, the host port
-   of the web UI (default `8080`). Compose binds it to `127.0.0.1` only, so
-   plain HTTP is not reachable from other hosts.
+   Optional: `SYNC_INTERVAL`, `GOOGLE_RATE`, `LOG_LEVEL`, and
+   `CALSYNC_PORT`, the host port of the web UI (default `8080`). Compose
+   binds it to `127.0.0.1` only, so plain HTTP is not reachable from other
+   hosts.
 3. `docker compose up -d`.
 4. Point the TLS reverse proxy for `URL` at `127.0.0.1:<CALSYNC_PORT>`. A
    proxy on another host or in a container network needs a different
@@ -104,7 +106,10 @@ The version with migration `0003` imports events under a hashed UID (see
   all copies.
 - Event IDs change, so calendar clients download the events again.
 - Old and new copies show side by side until that sync finishes.
-- A sync stopped midway, for example by rate limits, leaves duplicates. The
+- A rate limit slows the first sync and does not fail it: calsync paces
+  its requests at `GOOGLE_RATE` and backs off when Google still asks it
+  to.
+- A sync stopped midway, for example by a restart, leaves duplicates. The
   next complete run removes them.
 - A rollback to the previous version needs no action. That version keeps
   the hashed copies until a feed changes. Then it replaces them with

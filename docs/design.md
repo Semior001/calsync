@@ -12,14 +12,28 @@ the sync rules and why they are so. The code is in `internal/mirror` (sync),
   added it. Each sync acts with the owner's stored refresh token.
 - The sync loop is one goroutine. It syncs all mappings at start and on each
   tick of `SYNC_INTERVAL`, and handles "sync now" requests in between. So a
-  mapping never syncs twice at once, and calsync does not burst the Google
-  rate limits. A call that still hits one (429, or 403 `rateLimitExceeded` /
-  `userRateLimitExceeded`) is retried twice, after 1s and 2s. After that the
-  sync fails and the next run starts again.
+  mapping never syncs twice at once.
+- One rate limiter paces every Calendar API request, at `GOOGLE_RATE` per
+  second with a burst of 1. All users, the sync loop and the web UI share
+  it, as they share the project quota. Page fetches and retries count too,
+  as Google counts them. A request waits for its token until its context
+  ends. A web UI request has only the request context, so a low rate can
+  hold it a long time.
+- A call that still hits a rate limit (429, or 403 `rateLimitExceeded` /
+  `userRateLimitExceeded`) is retried with backoff. The wait starts at 1s
+  and doubles up to 32s. The retries stop when the next wait would pass the
+  context deadline or 2 minutes after the first attempt, whichever is
+  earlier. Then the call returns the last error. So calsync slows down on a
+  rate limit and does not fail at once. A web UI call, for example a
+  calendar list or create, has no deadline. It waits up to 2 minutes and
+  then fails.
 - One sync or delete may take at most 15 minutes. The Google calls, the
   token refresh and the feed fetch share this deadline. So a hung connection
   cannot hold the mutex and stop the loop; the sync fails and the next run
-  starts again.
+  starts again. A large first sync needs about calls / `GOOGLE_RATE`
+  seconds. When that passes 15 minutes, the next limiter wait fails at once
+  with "would exceed context deadline": 800 calls at 1 per second do not
+  fit.
 - "Sync now" goes through a queue of 16. When it is full, the row shows
   "busy, try again" and nothing is queued. A mapping already queued is not
   queued again. A new mapping that finds the queue full syncs on the next

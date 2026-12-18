@@ -7,6 +7,7 @@
 #   SESSION_SECRET        random secret signing the session cookie, 32+ characters
 #   ALLOWED_EMAILS        comma-separated Google accounts allowed to sign in
 #   SYNC_INTERVAL         interval between syncs (default 15m)
+#   GOOGLE_RATE           Calendar API requests per second, all users (default 5)
 #   LOG_LEVEL             debug, info, warn or error (default info)
 #   CALSYNC_PORT          host port of the web UI on 127.0.0.1 (default 8080)
 services:
@@ -20,6 +21,7 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?set the session secret}
       ALLOWED_EMAILS: ${ALLOWED_EMAILS:?set the allowed Google accounts}
       SYNC_INTERVAL: ${SYNC_INTERVAL:-15m}
+      GOOGLE_RATE: ${GOOGLE_RATE:-5}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DB_PATH: /data/calsync.db
       LISTEN: :8080

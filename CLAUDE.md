@@ -18,14 +18,16 @@ sync when behaviour, options or deployment change.
   and parse into `ics.Event`, with TZID normalisation in `tz.go`.
   `ics.Hash` is the feed hash over parsed events.
 - `internal/gcal` - Calendar API client: calendars, import, tagged listing,
-  delete, rate-limit retry. Owns the tag key, the EXDATE /
+  delete. Every request waits on the shared `rate.Limiter` (`throttle`
+  transport); a rate-limited call backs off until the context deadline or
+  2 minutes. Owns the tag key, the EXDATE /
   `originalStartTime` rendering and the iCalUID hash
   (`gcal.Target.ICalUID`, over mapping ID and feed UID): copies are imported
   and matched by the hash. Only the UID guard looks up the feed UID.
 - `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger`,
   `SyncMapping`, `Delete`. Sync semantics live here, not in `rest`.
-  `newCalendar` is the one place that builds a Calendar client;
-  `Syncer.Calendar` loads the user and calls it.
+  `Config.newCalendar` is the one place that builds a Calendar client,
+  with `Config.Limiter`; `Syncer.Calendar` loads the user and calls it.
 - `internal/rest` - web UI (Go templates, vendored htmx and Geist font in
   `web/`), Google sign-in, session and CSRF, mapping handlers.
 - `internal/redact` - `redact.Secret` for every secret and every ICS URL.
@@ -84,6 +86,9 @@ sync when behaviour, options or deployment change.
   Copies carry `Target.ICalUID(uid)`, not the feed UID: in `mirror` tests
   use `env.icalUID(uid)`, `env.copies(uid)` and `env.importBody(uid)`,
   which hash with the env's mapping ID.
+  `gcal.NewClient` and `mirror.Config` need a limiter: tests pass
+  `rate.NewLimiter(rate.Inf, 1)`. Throttle tests use a slow limiter and
+  take its token with `lim.Allow()`.
 - ICS parsing: fixtures in `internal/ics/testdata/*.ics`, one per case
   (recurrence, overrides, cancelled, all-day, time zones, Windows TZIDs).
 - Fetch and Google OAuth endpoints are faked with `httptest`.
