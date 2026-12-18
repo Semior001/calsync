@@ -52,6 +52,35 @@ type Event struct {
 	Sequence                            int
 }
 
+// MinutesADay is a day in minutes, the unit of Event.Minutes.
+const MinutesADay = 24 * 60
+
+// Minutes is the length of ev. An all-day event counts whole days by date,
+// whatever the DST of the zone it is read in.
+func (ev Event) Minutes() (int, error) {
+	if ev.Start.Date == "" {
+		return int(ev.End.Time.Sub(ev.Start.Time) / time.Minute), nil
+	}
+	days, err := ev.days()
+	if err != nil {
+		return 0, err
+	}
+	return days * MinutesADay, nil
+}
+
+// days is the number of dates an all-day event covers.
+func (ev Event) days() (int, error) {
+	s, err := time.Parse(time.DateOnly, ev.Start.Date)
+	if err != nil {
+		return 0, fmt.Errorf("parse start date %q: %w", ev.Start.Date, err)
+	}
+	e, err := time.Parse(time.DateOnly, ev.End.Date)
+	if err != nil {
+		return 0, fmt.Errorf("parse end date %q: %w", ev.End.Date, err)
+	}
+	return DaysBetween(s, e), nil
+}
+
 // Time is a DATE or DATE-TIME value of a feed.
 type Time struct {
 	Date     string    // YYYY-MM-DD for all-day values, empty otherwise
