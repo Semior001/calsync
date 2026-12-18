@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,21 +46,34 @@ func TestOpen_MigrationsIdempotent(t *testing.T) {
 	assert.Equal(t, redact.Secret("rt"), u.RefreshToken)
 }
 
+// openAtVersionWithUser builds a database at path with the first n migrations
+// applied and user a@x inserted, and returns it without the later ones.
+func openAtVersionWithUser(t *testing.T, path string, n int) *Store {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path)
+	require.NoError(t, err)
+	s := &Store{db: db}
+	files, err := fs.Glob(migrations, "migrations/*.sql")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(files), n)
+	for i, name := range files[:n] {
+		body, err := migrations.ReadFile(name)
+		require.NoError(t, err)
+		require.NoError(t, s.apply(t.Context(), i+1, string(body)))
+	}
+	now := time.Now().UTC()
+	_, err = s.db.ExecContext(t.Context(), `INSERT INTO users (email, refresh_token, created_at, updated_at) VALUES ('a@x', 'rt', ?, ?)`, now, now)
+	require.NoError(t, err)
+	return s
+}
+
 func TestOpen_NoteMigration(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "calsync.db")
 
-	// build a version 1 database by hand, as the first release left it
-	s := &Store{}
-	var err error
-	s.db, err = sql.Open("sqlite", "file:"+path)
-	require.NoError(t, err)
-	v1, err := migrations.ReadFile("migrations/0001_init.sql")
-	require.NoError(t, err)
-	require.NoError(t, s.apply(ctx, 1, string(v1)))
+	// a version 1 database, as the first release left it
+	s := openAtVersionWithUser(t, path, 1)
 	now := time.Now().UTC()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO users (email, refresh_token, created_at, updated_at) VALUES ('a@x', 'rt', ?, ?)`, now, now)
-	require.NoError(t, err)
 	for id, lastError := range map[string]string{
 		"skip":   "2 events skipped: UID already in calendar",
 		"reject": "1 events skipped: rejected by Google",
@@ -67,13 +81,13 @@ func TestOpen_NoteMigration(t *testing.T) {
 		"error":  "fetch feed: unexpected status 500",
 		"clean":  "",
 	} {
-		_, err = s.db.ExecContext(ctx, `INSERT INTO mappings (id, user_email, ics_url, calendar_id, calendar_name, last_error, created_at)
+		_, err := s.db.ExecContext(ctx, `INSERT INTO mappings (id, user_email, ics_url, calendar_id, calendar_name, last_error, created_at)
 			VALUES (?, 'a@x', 'https://x.test/f.ics', ?, 'n', ?, ?)`, id, "cal-"+id, lastError, now)
 		require.NoError(t, err)
 	}
 	require.NoError(t, s.db.Close())
 
-	s, err = Open(ctx, path)
+	s, err := Open(ctx, path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -90,6 +104,38 @@ func TestOpen_NoteMigration(t *testing.T) {
 		assert.Equal(t, tt.lastError, m.LastError, tt.id)
 		assert.Equal(t, tt.note, m.Note, tt.id)
 	}
+}
+
+func TestOpen_ShortUIDsMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "calsync.db")
+
+	// a version 2 database with feed state set
+	s := openAtVersionWithUser(t, path, 2)
+	now := time.Now().UTC().Truncate(time.Second)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO mappings (id, user_email, ics_url, calendar_id, calendar_name,
+			etag, last_modified, content_hash, last_sync, last_error, note, created_at)
+		VALUES ('m', 'a@x', 'https://x.test/f.ics', 'cal-m', 'n', '"e1"', 'Mon, 01 Jan 2026 00:00:00 GMT', 'h1', ?, 'boom', 'a note', ?)`,
+		now, now)
+	require.NoError(t, err)
+	require.NoError(t, s.db.Close())
+
+	s, err = Open(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	m, err := s.Mapping(ctx, "m")
+	require.NoError(t, err)
+	assert.Empty(t, m.ETag)
+	assert.Empty(t, m.LastModified)
+	assert.Empty(t, m.ContentHash)
+	assert.Equal(t, "a@x", m.UserEmail)
+	assert.Equal(t, redact.Secret("https://x.test/f.ics"), m.ICSURL)
+	assert.Equal(t, "cal-m", m.CalendarID)
+	assert.Equal(t, "n", m.CalendarName)
+	assert.True(t, now.Equal(m.LastSync), "last sync %v", m.LastSync)
+	assert.Equal(t, "boom", m.LastError)
+	assert.Equal(t, "a note", m.Note)
 }
 
 func TestOpen_Pragmas(t *testing.T) {
@@ -170,7 +216,9 @@ func TestMappings(t *testing.T) {
 
 	t.Run("create", func(t *testing.T) {
 		_, a1, a2, _ := seed(t)
-		assert.Len(t, a1.ID, 16)
+		// gcal.Target.ICalUID hashes "<mapping ID>/<feed UID>", which is
+		// unambiguous only while the ID has no "/"
+		assert.Regexp(t, `^[0-9a-f]{16}$`, a1.ID)
 		assert.False(t, a1.CreatedAt.IsZero())
 		assert.NotEqual(t, a1.ID, a2.ID)
 	})
