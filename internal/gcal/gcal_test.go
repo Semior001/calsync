@@ -659,8 +659,8 @@ func TestClient_RateLimitRetry(t *testing.T) {
 			failure: gcaltest.Failure{Status: http.StatusForbidden, Reason: "rateLimitExceeded", Times: 2}, calls: 3},
 		{name: "403 user rate limit retried",
 			failure: gcaltest.Failure{Status: http.StatusForbidden, Reason: "userRateLimitExceeded", Times: 1}, calls: 2},
-		{name: "gives up after three attempts",
-			failure: gcaltest.Failure{Status: http.StatusTooManyRequests}, calls: 3, wantErr: true},
+		{name: "retries past three attempts",
+			failure: gcaltest.Failure{Status: http.StatusTooManyRequests, Times: 3}, calls: 4},
 		{name: "403 without rate limit reason not retried",
 			failure: gcaltest.Failure{Status: http.StatusForbidden, Reason: "forbidden"}, calls: 1, wantErr: true},
 		{name: "500 not retried", failure: gcaltest.Failure{Status: http.StatusInternalServerError}, calls: 1, wantErr: true},
@@ -684,12 +684,29 @@ func TestClient_RateLimitRetry(t *testing.T) {
 		})
 	}
 
+	t.Run("stops before a wait past the deadline", func(t *testing.T) {
+		t.Parallel()
+		srv, c := newSrv(t)
+		srv.Inject(http.MethodGet, path, gcaltest.Failure{Status: http.StatusTooManyRequests})
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer cancel()
+
+		_, err := c.TimeZone(ctx, "feed")
+		var gerr *googleapi.Error
+		require.ErrorAs(t, err, &gerr, "the last API error is returned")
+		assert.Equal(t, http.StatusTooManyRequests, gerr.Code)
+		assert.Equal(t, 2, calls(srv), "one wait of 1s fits, the next of 2s does not")
+		assert.Less(t, time.Since(start), 1200*time.Millisecond, "returned after the 1s wait, well before the deadline")
+	})
+
 	t.Run("stops waiting on cancel", func(t *testing.T) {
 		t.Parallel()
 		srv, c := newSrv(t)
 		srv.Inject(http.MethodGet, path, gcaltest.Failure{Status: http.StatusTooManyRequests})
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		time.AfterFunc(100*time.Millisecond, cancel)
 
 		start := time.Now()
 		_, err := c.TimeZone(ctx, "feed")
@@ -812,6 +829,46 @@ type closeRecorder struct {
 func (r *closeRecorder) Close() error {
 	r.closed = true
 	return nil
+}
+
+func TestRetryStop(t *testing.T) {
+	start := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	withDeadline := func(dl time.Time) context.Context {
+		ctx, cancel := context.WithDeadline(t.Context(), dl)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	tests := []struct {
+		name string
+		ctx  context.Context
+		want time.Time
+	}{
+		{name: "no deadline", ctx: t.Context(), want: start.Add(2 * time.Minute)},
+		{name: "deadline before the window", ctx: withDeadline(start.Add(time.Minute)), want: start.Add(time.Minute)},
+		{name: "deadline after the window", ctx: withDeadline(start.Add(time.Hour)), want: start.Add(2 * time.Minute)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, retryStop(tt.ctx, start))
+		})
+	}
+}
+
+func TestNextRetryDelay(t *testing.T) {
+	tests := []struct {
+		name     string
+		in, want time.Duration
+	}{
+		{name: "doubles", in: time.Second, want: 2 * time.Second},
+		{name: "doubles below the cap", in: 8 * time.Second, want: 16 * time.Second},
+		{name: "reaches the cap", in: 16 * time.Second, want: 32 * time.Second},
+		{name: "stays at the cap", in: 32 * time.Second, want: 32 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, nextRetryDelay(tt.in))
+		})
+	}
 }
 
 func TestFake_RejectsExpandedListing(t *testing.T) {

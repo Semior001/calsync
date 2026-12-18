@@ -24,11 +24,13 @@ import (
 // its value is the mapping ID.
 const tagKey = "calsync-mapping"
 
-// retryAttempts and retryBase bound the retries of a rate-limited call:
-// waits of 1s and 2s before giving up.
+// retryBase, retryMaxDelay and retryWindow shape the backoff of a
+// rate-limited call: waits double from 1s up to 32s, and retries stop once
+// the next wait would pass the context deadline or 2 minutes from the start.
 const (
-	retryAttempts = 3
 	retryBase     = time.Second
+	retryMaxDelay = 32 * time.Second
+	retryWindow   = 2 * time.Minute
 )
 
 // Client calls the Google Calendar API on behalf of one user.
@@ -348,19 +350,39 @@ func calendarZone(tz string) (string, *time.Location, error) {
 }
 
 // retry runs call again with exponential backoff while Google answers with
-// a rate limit error, at most retryAttempts times in all.
+// a rate limit error, until retryStop or the context ends. The stop rule
+// ignores the limiter wait inside the next attempt, so near the deadline that
+// attempt may fail in the limiter instead of with a rate limit.
 func retry(ctx context.Context, call func() error) error {
-	for attempt := 0; ; attempt++ {
+	stop := retryStop(ctx, time.Now())
+	delay := retryBase
+	for {
 		err := call()
-		if err == nil || attempt == retryAttempts-1 || !rateLimited(err) {
+		if err == nil || !rateLimited(err) || time.Now().Add(delay).After(stop) {
 			return err
 		}
 		select {
 		case <-ctx.Done():
 			return err
-		case <-time.After(retryBase << attempt):
+		case <-time.After(delay):
 		}
+		delay = nextRetryDelay(delay)
 	}
+}
+
+// retryStop is the time after which retry starting at start waits no more:
+// the earlier of the context deadline and retryWindow after start.
+func retryStop(ctx context.Context, start time.Time) time.Time {
+	stop := start.Add(retryWindow)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(stop) {
+		return dl
+	}
+	return stop
+}
+
+// nextRetryDelay doubles the wait d, up to retryMaxDelay.
+func nextRetryDelay(d time.Duration) time.Duration {
+	return min(d*2, retryMaxDelay)
 }
 
 // rateLimited reports whether err is a Calendar API rate limit: 429, or
