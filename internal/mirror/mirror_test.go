@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
 	"google.golang.org/api/calendar/v3"
 
 	"github.com/Semior001/calsync/internal/gcal"
@@ -189,6 +190,7 @@ func newEnv(t *testing.T) *env {
 		},
 		Fetcher:      &ics.Fetcher{Client: feed.Client(), MaxSize: 1 << 20},
 		CalendarOpts: cal.Options(),
+		Limiter:      rate.NewLimiter(rate.Inf, 1),
 		Allowed:      []string{email},
 	})
 	return &env{store: st, cal: cal, feed: feed, token: tok, syncer: s, m: m}
@@ -1107,6 +1109,21 @@ func TestSyncer_Timeout(t *testing.T) {
 		assert.Len(t, tr.deadlines, 2, "token, tagged")
 		assertBounded(t, tr, start)
 	})
+}
+
+func TestSyncer_CalendarLimiter(t *testing.T) {
+	e := newEnv(t)
+	lim := rate.NewLimiter(rate.Every(time.Minute), 1)
+	require.True(t, lim.Allow())
+	e.syncer.Limiter = lim
+
+	gc, err := e.syncer.Calendar(t.Context(), email)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err = gc.TimeZone(ctx, calID)
+	require.ErrorContains(t, err, "would exceed context deadline", "the client waits on the configured limiter")
+	assert.Empty(t, e.cal.Calls())
 }
 
 func TestSyncer_Delete(t *testing.T) {

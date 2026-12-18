@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,6 +30,7 @@ func newCommand(ctx context.Context, t *testing.T) Command {
 	}
 	c.Google.ClientID = "client"
 	c.Google.ClientSecret = "client-secret"
+	c.Google.Rate = 5
 	c.Context = ctx
 	return c
 }
@@ -113,18 +115,22 @@ func TestCommand_Execute(t *testing.T) {
 	tbl := []struct {
 		name, url string
 		interval  time.Duration
+		rate      float64
 		wantErr   string
 	}{
-		{name: "unparsable url", url: "http://bad host", interval: time.Hour, wantErr: "parse url"},
-		{name: "relative url", url: "/calsync", interval: time.Hour, wantErr: "must be absolute"},
-		{name: "unsupported scheme", url: "ftp://calsync.example.com", interval: time.Hour, wantErr: "must be absolute"},
-		{name: "zero interval", url: "https://calsync.example.com", interval: 0, wantErr: "must be positive"},
-		{name: "negative interval", url: "https://calsync.example.com", interval: -time.Minute, wantErr: "must be positive"},
+		{name: "unparsable url", url: "http://bad host", interval: time.Hour, rate: 5, wantErr: "parse url"},
+		{name: "relative url", url: "/calsync", interval: time.Hour, rate: 5, wantErr: "must be absolute"},
+		{name: "unsupported scheme", url: "ftp://calsync.example.com", interval: time.Hour, rate: 5, wantErr: "must be absolute"},
+		{name: "zero interval", url: "https://calsync.example.com", interval: 0, rate: 5, wantErr: "must be positive"},
+		{name: "negative interval", url: "https://calsync.example.com", interval: -time.Minute, rate: 5, wantErr: "must be positive"},
+		{name: "zero rate", url: "https://calsync.example.com", interval: time.Hour, rate: 0, wantErr: "google rate"},
+		{name: "negative rate", url: "https://calsync.example.com", interval: time.Hour, rate: -1, wantErr: "google rate"},
+		{name: "NaN rate", url: "https://calsync.example.com", interval: time.Hour, rate: math.NaN(), wantErr: "google rate"},
 	}
 	for _, tt := range tbl {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newCommand(t.Context(), t)
-			c.URL, c.SyncInterval = tt.url, tt.interval
+			c.URL, c.SyncInterval, c.Google.Rate = tt.url, tt.interval, tt.rate
 			err := c.Execute(nil)
 			require.ErrorIs(t, err, cmd.ExitUsage)
 			assert.ErrorContains(t, err, tt.wantErr)

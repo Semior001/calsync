@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
 	"google.golang.org/api/calendar/v3"
 
 	"github.com/Semior001/calsync/internal/gcal/gcaltest"
@@ -145,7 +146,7 @@ func newEnv(t *testing.T, publicURL string) *env {
 	s.Version = "v-test"
 	s.Syncer = mirror.NewSyncer(mirror.Config{
 		Store: st, OAuth: s.OAuth, Fetcher: &ics.Fetcher{Client: http.DefaultClient, MaxSize: 1 << 20},
-		CalendarOpts: cal.Options(), Interval: time.Hour, Allowed: s.Allowed,
+		CalendarOpts: cal.Options(), Limiter: rate.NewLimiter(rate.Inf, 1), Interval: time.Hour, Allowed: s.Allowed,
 	})
 	return &env{srv: s, h: s.routes(), store: st, google: g, cal: cal, dbPath: dbPath}
 }

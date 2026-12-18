@@ -2,13 +2,16 @@ package gcal
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/googleapi"
 
@@ -18,7 +21,7 @@ import (
 
 func newTestClient(t *testing.T, srv *gcaltest.Server) *Client {
 	t.Helper()
-	c, err := NewClient(t.Context(), srv.Client(), srv.Options()...)
+	c, err := NewClient(t.Context(), srv.Client(), rate.NewLimiter(rate.Inf, 1), srv.Options()...)
 	require.NoError(t, err)
 	return c
 }
@@ -706,6 +709,109 @@ func TestClient_RateLimitRetry(t *testing.T) {
 		require.NoError(t, c.Import(t.Context(), Target{CalendarID: "feed", TimeZone: "UTC", MappingID: "m1"}, ev))
 		assert.Len(t, srv.Events("feed"), 1)
 	})
+}
+
+func TestClient_Throttle(t *testing.T) {
+	newSrv := func(t *testing.T, lim *rate.Limiter) (*gcaltest.Server, *Client) {
+		t.Helper()
+		srv := gcaltest.NewServer(t, 0)
+		srv.AddCalendar(calendar.CalendarListEntry{Id: "feed", AccessRole: "owner", TimeZone: "UTC"})
+		c, err := NewClient(t.Context(), srv.Client(), lim, srv.Options()...)
+		require.NoError(t, err)
+		return srv, c
+	}
+	// spent is a limiter whose only token is taken, so the next wait lasts a minute
+	spent := func(t *testing.T) *rate.Limiter {
+		t.Helper()
+		lim := rate.NewLimiter(rate.Every(time.Minute), 1)
+		require.True(t, lim.Allow())
+		return lim
+	}
+
+	t.Run("paces requests", func(t *testing.T) {
+		t.Parallel()
+		srv, c := newSrv(t, rate.NewLimiter(rate.Every(50*time.Millisecond), 1))
+		start := time.Now()
+		for range 4 {
+			_, err := c.TimeZone(t.Context(), "feed")
+			require.NoError(t, err)
+		}
+		assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond)
+		assert.Len(t, srv.Calls(), 4)
+	})
+
+	t.Run("cancel while waiting", func(t *testing.T) {
+		t.Parallel()
+		srv, c := newSrv(t, spent(t))
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(50*time.Millisecond, cancel)
+
+		_, err := c.TimeZone(ctx, "feed")
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, srv.Calls())
+	})
+
+	t.Run("deadline before next token", func(t *testing.T) {
+		t.Parallel()
+		srv, c := newSrv(t, spent(t))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		start := time.Now()
+		_, err := c.TimeZone(ctx, "feed")
+		require.ErrorContains(t, err, "wait rate limiter")
+		require.ErrorContains(t, err, "would exceed context deadline")
+		assert.Less(t, time.Since(start), 500*time.Millisecond, "returns at once")
+		assert.Empty(t, srv.Calls())
+	})
+
+	t.Run("caller's transport unchanged", func(t *testing.T) {
+		t.Parallel()
+		srv := gcaltest.NewServer(t, 0)
+		hc := srv.Client()
+		tr := hc.Transport
+		_, err := NewClient(t.Context(), hc, rate.NewLimiter(rate.Inf, 1), srv.Options()...)
+		require.NoError(t, err)
+		assert.Equal(t, tr, hc.Transport)
+	})
+
+	t.Run("client without transport", func(t *testing.T) {
+		t.Parallel()
+		srv := gcaltest.NewServer(t, 0)
+		srv.AddCalendar(calendar.CalendarListEntry{Id: "feed", AccessRole: "owner", TimeZone: "UTC"})
+		c, err := NewClient(t.Context(), &http.Client{}, rate.NewLimiter(rate.Inf, 1), srv.Options()...)
+		require.NoError(t, err)
+
+		tz, err := c.TimeZone(t.Context(), "feed")
+		require.NoError(t, err, "the default transport reaches the server")
+		assert.Equal(t, "UTC", tz)
+		assert.Len(t, srv.Calls(), 1)
+	})
+
+	t.Run("body closed when the wait fails", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		body := &closeRecorder{Reader: strings.NewReader("{}")}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://calendar.invalid", body)
+		require.NoError(t, err)
+
+		resp, err := throttle{base: http.DefaultTransport, lim: spent(t)}.RoundTrip(req)
+		require.ErrorContains(t, err, "wait rate limiter")
+		assert.Nil(t, resp)
+		assert.True(t, body.closed)
+	})
+}
+
+// closeRecorder is a request body that records whether it was closed.
+type closeRecorder struct {
+	io.Reader
+	closed bool
+}
+
+func (r *closeRecorder) Close() error {
+	r.closed = true
+	return nil
 }
 
 func TestFake_RejectsExpandedListing(t *testing.T) {

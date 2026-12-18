@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"golang.org/x/time/rate"
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -72,14 +73,39 @@ func (t Target) ICalUID(uid string) string {
 }
 
 // NewClient makes a Client that sends requests through hc, which must
-// already carry the user's credentials. opts may override the endpoint.
-func NewClient(ctx context.Context, hc *http.Client, opts ...option.ClientOption) (*Client, error) {
-	opts = append([]option.ClientOption{option.WithHTTPClient(hc)}, opts...)
+// already carry the user's credentials, each after a token from lim. hc
+// itself is not changed. opts may override the endpoint.
+func NewClient(ctx context.Context, hc *http.Client, lim *rate.Limiter, opts ...option.ClientOption) (*Client, error) {
+	base := hc.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	throttled := *hc
+	throttled.Transport = throttle{base: base, lim: lim}
+	opts = append([]option.ClientOption{option.WithHTTPClient(&throttled)}, opts...)
 	svc, err := calendar.NewService(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("new calendar service: %w", err)
 	}
 	return &Client{svc: svc}, nil
+}
+
+// throttle sends each request after a token from lim, so every request to
+// the API counts: listing pages and retries included, as Google counts them.
+type throttle struct {
+	base http.RoundTripper
+	lim  *rate.Limiter
+}
+
+func (t throttle) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := t.lim.Wait(req.Context()); err != nil {
+		// a RoundTripper closes the body even on error
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, fmt.Errorf("wait rate limiter: %w", err)
+	}
+	return t.base.RoundTrip(req)
 }
 
 // Calendars lists the calendars the user can write to.

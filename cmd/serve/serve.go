@@ -4,6 +4,7 @@ package serve
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 
 	"github.com/Semior001/calsync/cmd"
 	"github.com/Semior001/calsync/internal/ics"
@@ -34,6 +36,7 @@ type Command struct {
 	Google struct {
 		ClientID     string        `long:"client-id"     env:"CLIENT_ID"     required:"true" description:"OAuth client id of the Google Cloud project"`
 		ClientSecret redact.Secret `long:"client-secret" env:"CLIENT_SECRET" required:"true" description:"OAuth client secret of the Google Cloud project"` //nolint:gosec // intentional secret field
+		Rate         float64       `long:"rate"          env:"RATE"          default:"5"     description:"Calendar API requests per second, shared by all users"`
 	} `group:"google" namespace:"google" env-namespace:"GOOGLE"`
 
 	URL           string        `long:"url"            env:"URL"            required:"true"                 description:"public URL of the web UI; the OAuth callback is <url>/auth/callback"`
@@ -57,6 +60,9 @@ func (c Command) Execute([]string) error {
 	}
 	if c.SyncInterval <= 0 {
 		return fmt.Errorf("sync interval %s must be positive: %w", c.SyncInterval, cmd.ExitUsage)
+	}
+	if math.IsNaN(c.Google.Rate) || c.Google.Rate <= 0 {
+		return fmt.Errorf("google rate %g must be positive: %w", c.Google.Rate, cmd.ExitUsage)
 	}
 	// go-flags accepts a set but empty variable, and an empty key signs
 	// sessions anyone can forge
@@ -90,6 +96,7 @@ func (c Command) Execute([]string) error {
 		Fetcher:  &ics.Fetcher{Client: &http.Client{Timeout: fetchTimeout}, MaxSize: maxFeedSize},
 		Interval: c.SyncInterval,
 		Allowed:  allowed,
+		Limiter:  rate.NewLimiter(rate.Limit(c.Google.Rate), 1), // burst 1: no spikes above GOOGLE_RATE
 	})
 	srv := &rest.Server{
 		Store:       st,

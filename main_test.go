@@ -24,7 +24,7 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"LOG_LEVEL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "URL", "SESSION_SECRET",
-		"ALLOWED_EMAILS", "LISTEN", "DB_PATH", "SYNC_INTERVAL",
+		"ALLOWED_EMAILS", "LISTEN", "DB_PATH", "SYNC_INTERVAL", "GOOGLE_RATE",
 	} {
 		t.Setenv(k, "")
 		require.NoError(t, os.Unsetenv(k))
@@ -94,6 +94,7 @@ func TestRun_ServeDefaults(t *testing.T) {
 	assert.Equal(t, ":8080", s.Listen)
 	assert.Equal(t, "/data/calsync.db", s.DBPath)
 	assert.Equal(t, 15*time.Minute, s.SyncInterval)
+	assert.InDelta(t, 5.0, s.Google.Rate, 0)
 	assert.Equal(t, []string{"a@example.com"}, s.AllowedEmails)
 }
 

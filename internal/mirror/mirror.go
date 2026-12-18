@@ -15,6 +15,7 @@ import (
 
 	"github.com/samber/lo"
 	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 
@@ -50,6 +51,7 @@ type Config struct {
 	OAuth        *oauth2.Config
 	Fetcher      *ics.Fetcher
 	CalendarOpts []option.ClientOption // e.g. the endpoint of a fake API
+	Limiter      *rate.Limiter         // paces every Calendar API request, shared by all users
 	Interval     time.Duration
 	Allowed      allowlist.Emails // emails whose mappings are synced
 }
@@ -468,16 +470,14 @@ func (s *Syncer) Calendar(ctx context.Context, email string) (*gcal.Client, erro
 	if err != nil {
 		return nil, fmt.Errorf("load user: %w", err)
 	}
-	return newCalendar(ctx, s.OAuth, u.RefreshToken, s.CalendarOpts)
+	return s.newCalendar(ctx, u.RefreshToken)
 }
 
 // newCalendar makes a Calendar client from a refresh token; it is the one
 // place that builds one. A refresh token Google no longer accepts gives
 // ErrAccessRevoked.
-func newCalendar(ctx context.Context, oauth *oauth2.Config, refresh redact.Secret,
-	opts []option.ClientOption,
-) (*gcal.Client, error) {
-	ts := oauth.TokenSource(ctx, &oauth2.Token{RefreshToken: string(refresh)})
+func (c Config) newCalendar(ctx context.Context, refresh redact.Secret) (*gcal.Client, error) {
+	ts := c.OAuth.TokenSource(ctx, &oauth2.Token{RefreshToken: string(refresh)})
 	// refresh now, so a revoked token is told apart from API errors
 	if _, err := ts.Token(); err != nil {
 		if rerr, ok := errors.AsType[*oauth2.RetrieveError](err); ok && rerr.ErrorCode == "invalid_grant" {
@@ -486,7 +486,7 @@ func newCalendar(ctx context.Context, oauth *oauth2.Config, refresh redact.Secre
 		return nil, fmt.Errorf("refresh access token: %w", err)
 	}
 
-	gc, err := gcal.NewClient(ctx, oauth2.NewClient(ctx, ts), opts...)
+	gc, err := gcal.NewClient(ctx, oauth2.NewClient(ctx, ts), c.Limiter, c.CalendarOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("new calendar client: %w", err)
 	}
