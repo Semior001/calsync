@@ -1,4 +1,4 @@
-// Package store keeps users and feed mappings in SQLite.
+// Package store keeps users, feed mappings and their filters in SQLite.
 package store
 
 import (
@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"github.com/Semior001/calsync/internal/filter"
 	"github.com/Semior001/calsync/internal/redact"
 )
 
@@ -46,6 +48,7 @@ type Mapping struct {
 	LastSync     time.Time // zero when never synced
 	LastError    string    // failure of the last sync, empty after a successful one
 	Note         string    // non-fatal note of the last applied feed, kept while it is unchanged
+	FiltersHash  string    // filter.Set.Fingerprint of the filters the last successful sync applied
 	CreatedAt    time.Time
 }
 
@@ -56,6 +59,7 @@ type SyncState struct {
 	ContentHash  string
 	LastSync     time.Time
 	Note         string // non-fatal note shown to the user
+	FiltersHash  string // filter.Set.Fingerprint of the filters the sync applied
 }
 
 // Store is a SQLite-backed store.
@@ -175,9 +179,7 @@ func (s *Store) User(ctx context.Context, email string) (User, error) {
 // CreateMapping inserts a mapping with a new random ID and returns it.
 // A calendar already used by another mapping returns ErrCalendarTaken.
 func (s *Store) CreateMapping(ctx context.Context, m Mapping) (Mapping, error) {
-	id := make([]byte, 8)
-	_, _ = rand.Read(id) // never returns an error
-	m.ID = hex.EncodeToString(id)
+	m.ID = newID()
 	m.CreatedAt = time.Now().UTC()
 
 	_, err := s.db.ExecContext(ctx, `
@@ -194,8 +196,15 @@ func (s *Store) CreateMapping(ctx context.Context, m Mapping) (Mapping, error) {
 	return m, nil
 }
 
+// newID returns a random hex ID.
+func newID() string {
+	id := make([]byte, 8)
+	_, _ = rand.Read(id) // never returns an error
+	return hex.EncodeToString(id)
+}
+
 const mappingColumns = `id, user_email, ics_url, calendar_id, calendar_name, etag,
-	last_modified, content_hash, last_sync, last_error, note, created_at`
+	last_modified, content_hash, last_sync, last_error, note, filters_hash, created_at`
 
 // Mapping returns the mapping by ID; a missing mapping wraps sql.ErrNoRows.
 func (s *Store) Mapping(ctx context.Context, id string) (Mapping, error) {
@@ -254,7 +263,7 @@ func scanMapping(row interface{ Scan(dest ...any) error }) (Mapping, error) {
 		lastSync sql.NullTime
 	)
 	err := row.Scan(&m.ID, &m.UserEmail, &icsURL, &m.CalendarID, &m.CalendarName, &m.ETag,
-		&m.LastModified, &m.ContentHash, &lastSync, &m.LastError, &m.Note, &m.CreatedAt)
+		&m.LastModified, &m.ContentHash, &lastSync, &m.LastError, &m.Note, &m.FiltersHash, &m.CreatedAt)
 	if err != nil {
 		return Mapping{}, err
 	}
@@ -275,8 +284,8 @@ func (s *Store) DeleteMapping(ctx context.Context, id string) error {
 // clears the last error.
 func (s *Store) RecordSync(ctx context.Context, id string, st SyncState) error {
 	err := s.exec(ctx, `UPDATE mappings SET etag = ?, last_modified = ?, content_hash = ?,
-		last_sync = ?, note = ?, last_error = '' WHERE id = ?`,
-		st.ETag, st.LastModified, st.ContentHash, st.LastSync.UTC(), st.Note, id)
+		last_sync = ?, note = ?, filters_hash = ?, last_error = '' WHERE id = ?`,
+		st.ETag, st.LastModified, st.ContentHash, st.LastSync.UTC(), st.Note, st.FiltersHash, id)
 	if err != nil {
 		return fmt.Errorf("record sync %s: %w", id, err)
 	}
@@ -298,6 +307,150 @@ func (s *Store) RecordError(ctx context.Context, id, msg string) error {
 func (s *Store) ResetFeed(ctx context.Context, id string) error {
 	if err := s.exec(ctx, `UPDATE mappings SET etag = '', last_modified = '', content_hash = '' WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("reset feed %s: %w", id, err)
+	}
+	return nil
+}
+
+const ruleColumns = `id, mapping_id, name, enabled, match, conditions, created_at`
+
+// Rules returns the rules of the mapping, oldest first.
+func (s *Store) Rules(ctx context.Context, mappingID string) ([]filter.Rule, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+ruleColumns+` FROM filter_rules
+		WHERE mapping_id = ? ORDER BY created_at, id`, mappingID)
+	if err != nil {
+		return nil, fmt.Errorf("select rules of %s: %w", mappingID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var rs []filter.Rule
+	for rows.Next() {
+		r, err := scanRule(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan rule: %w", err)
+		}
+		rs = append(rs, r)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate rules: %w", err)
+	}
+	return rs, nil
+}
+
+// Rule returns the rule of the mapping by ID; a missing rule, or one of
+// another mapping, wraps sql.ErrNoRows.
+func (s *Store) Rule(ctx context.Context, mappingID, ruleID string) (filter.Rule, error) {
+	r, err := scanRule(s.db.QueryRowContext(ctx, `SELECT `+ruleColumns+` FROM filter_rules
+		WHERE mapping_id = ? AND id = ?`, mappingID, ruleID))
+	if err != nil {
+		return filter.Rule{}, fmt.Errorf("select rule %s: %w", ruleID, err)
+	}
+	return r, nil
+}
+
+func scanRule(row interface{ Scan(dest ...any) error }) (filter.Rule, error) {
+	var (
+		r     filter.Rule
+		conds string
+	)
+	if err := row.Scan(&r.ID, &r.MappingID, &r.Name, &r.Enabled, &r.Match, &conds, &r.CreatedAt); err != nil {
+		return filter.Rule{}, err
+	}
+	if err := json.Unmarshal([]byte(conds), &r.Conditions); err != nil {
+		return filter.Rule{}, fmt.Errorf("decode conditions of rule %s: %w", r.ID, err)
+	}
+	return r, nil
+}
+
+// SaveRule inserts a rule with an empty ID under a new random ID, or
+// updates the name, match and conditions of the rule with r.ID of mapping
+// r.MappingID, and returns the stored rule. An update keeps Enabled, so it
+// does not undo a SetRuleEnabled from another tab. An update of a missing
+// rule, or one of another mapping, wraps sql.ErrNoRows.
+func (s *Store) SaveRule(ctx context.Context, r filter.Rule) (filter.Rule, error) {
+	conds, err := json.Marshal(r.Conditions)
+	if err != nil {
+		return filter.Rule{}, fmt.Errorf("encode conditions: %w", err)
+	}
+
+	if r.ID != "" {
+		err = s.exec(ctx, `UPDATE filter_rules SET name = ?, match = ?, conditions = ?
+			WHERE mapping_id = ? AND id = ?`, r.Name, r.Match, string(conds), r.MappingID, r.ID)
+		if err != nil {
+			return filter.Rule{}, fmt.Errorf("update rule %s: %w", r.ID, err)
+		}
+		return s.Rule(ctx, r.MappingID, r.ID)
+	}
+
+	r.ID = newID()
+	r.CreatedAt = time.Now().UTC()
+	_, err = s.db.ExecContext(ctx, `INSERT INTO filter_rules (id, mapping_id, name, enabled, match, conditions, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, r.ID, r.MappingID, r.Name, r.Enabled, r.Match, string(conds), r.CreatedAt)
+	if err != nil {
+		return filter.Rule{}, fmt.Errorf("insert rule: %w", err)
+	}
+	return r, nil
+}
+
+// SetRuleEnabled turns the rule of the mapping on or off and leaves the
+// rest of it as stored; a missing rule, or one of another mapping, wraps
+// sql.ErrNoRows.
+func (s *Store) SetRuleEnabled(ctx context.Context, mappingID, ruleID string, enabled bool) error {
+	err := s.exec(ctx, `UPDATE filter_rules SET enabled = ? WHERE mapping_id = ? AND id = ?`, enabled, mappingID, ruleID)
+	if err != nil {
+		return fmt.Errorf("set enabled of rule %s: %w", ruleID, err)
+	}
+	return nil
+}
+
+// DeleteRule deletes the rule of the mapping; a missing rule, or one of
+// another mapping, wraps sql.ErrNoRows.
+func (s *Store) DeleteRule(ctx context.Context, mappingID, ruleID string) error {
+	if err := s.exec(ctx, `DELETE FROM filter_rules WHERE mapping_id = ? AND id = ?`, mappingID, ruleID); err != nil {
+		return fmt.Errorf("delete rule %s: %w", ruleID, err)
+	}
+	return nil
+}
+
+// Hides returns the manual hides of the mapping, ordered by UID and key.
+func (s *Store) Hides(ctx context.Context, mappingID string) ([]filter.Hide, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT uid, key FROM event_hides
+		WHERE mapping_id = ? ORDER BY uid, key`, mappingID)
+	if err != nil {
+		return nil, fmt.Errorf("select hides of %s: %w", mappingID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var hs []filter.Hide
+	for rows.Next() {
+		var h filter.Hide
+		if err = rows.Scan(&h.UID, &h.Key); err != nil {
+			return nil, fmt.Errorf("scan hide: %w", err)
+		}
+		hs = append(hs, h)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate hides: %w", err)
+	}
+	return hs, nil
+}
+
+// Hide stores hide h of the mapping. Hiding twice is a no-op.
+func (s *Store) Hide(ctx context.Context, mappingID string, h filter.Hide) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO event_hides (mapping_id, uid, key) VALUES (?, ?, ?)
+		ON CONFLICT DO NOTHING`, mappingID, h.UID, h.Key)
+	if err != nil {
+		return fmt.Errorf("insert hide: %w", err)
+	}
+	return nil
+}
+
+// Unhide removes hide h of the mapping; a missing hide wraps
+// sql.ErrNoRows.
+func (s *Store) Unhide(ctx context.Context, mappingID string, h filter.Hide) error {
+	err := s.exec(ctx, `DELETE FROM event_hides WHERE mapping_id = ? AND uid = ? AND key = ?`,
+		mappingID, h.UID, h.Key)
+	if err != nil {
+		return fmt.Errorf("delete hide: %w", err)
 	}
 	return nil
 }
