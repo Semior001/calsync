@@ -533,6 +533,21 @@ func TestServer_StaticActionsAligned(t *testing.T) {
 	assert.Contains(t, rule, "vertical-align: middle")
 }
 
+func TestServer_StaticSpinnerReducedMotion(t *testing.T) {
+	e := newEnv(t, "https://calsync.example.com")
+	resp := e.do(t, httptest.NewRequest(http.MethodGet, "/static/style.css", http.NoBody))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	css := body(t, resp)
+
+	// a still spinner reads as a hung page; Windows reports reduced motion
+	// whenever its animation effects are off
+	rules := regexp.MustCompile(`\.spinner \{[^}]*\}`).FindAllString(css, -1)
+	require.NotEmpty(t, rules)
+	for _, r := range rules {
+		assert.NotContains(t, r, "animation: none", r)
+	}
+}
+
 func TestServer_StaticTextContrast(t *testing.T) {
 	e := newEnv(t, "https://calsync.example.com")
 	resp := e.do(t, httptest.NewRequest(http.MethodGet, "/static/style.css", http.NoBody))

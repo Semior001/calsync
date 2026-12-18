@@ -100,8 +100,10 @@ button.htmx-request .spinner { display: inline-block; }
 button.icon { position: relative; }
 button.icon .spinner { position: absolute; inset: 0; margin: auto; background: var(--ground); box-shadow: 0 0 0 4px var(--ground); }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* a spinner is the only sign a request runs, so it keeps turning under
+   reduced motion, slower; decorative motion stops */
 @media (prefers-reduced-motion: reduce) {
-  .spinner { animation: none; }
+  .spinner { animation-duration: 1.5s; }
 }
 
 input[type=url], input[type=text], select {
