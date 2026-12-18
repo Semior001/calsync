@@ -1,0 +1,124 @@
+{{define "filters" -}}
+<section class="filters">
+<div class="filters-head">
+<a class="back" href="/"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 2L4 7l5 5"/></svg>Your feeds</a>
+<div class="filters-title">
+<h1>Filters</h1>
+<span class="host">{{.Host}}</span>
+<svg width="16" height="10" viewBox="0 0 16 10" fill="none" stroke-width="2" aria-hidden="true"><path d="M0 5h13M9 1l4 4-4 4"/></svg>
+<span>{{.CalendarName}}</span>
+</div>
+<p class="lead">Hidden events are not copied to Google. calsync removes copies it already made and brings them back when you unhide them.</p>
+</div>
+
+<section class="box" aria-labelledby="rules-h">
+<div class="box-head">
+<div>
+<h2 id="rules-h">Rules</h2>
+<p class="hint">An event is hidden when it matches an enabled rule.</p>
+</div>
+<a class="button" href="/mappings/{{.ID}}/rules/new"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>Add rule</a>
+</div>
+{{- range .Rules}}
+<div class="rule-row">
+<label class="rule-toggle"><input type="checkbox" name="enabled" value="true"{{if .Enabled}} checked{{end}} hx-post="/mappings/{{$.ID}}/rules/{{.ID}}/enabled" hx-swap="none" hx-on::response-error="this.checked = !this.checked" hx-on::send-error="this.checked = !this.checked">
+<span class="rule-text"><span class="rule-name">{{.Name}}</span><span class="rule-summary">{{.Summary}}</span></span></label>
+{{- if .Counted}}
+<span class="rule-count">Matches {{.Matches}} {{if eq .Matches 1}}event{{else}}events{{end}} this week</span>
+{{- end}}
+<a class="button" href="/mappings/{{$.ID}}/rules/{{.ID}}">Edit</a>
+</div>
+{{- else}}
+<p class="box-empty">No rules yet.</p>
+{{- end}}
+</section>
+
+{{template "week" .}}
+</section>
+{{- end}}
+
+{{define "week" -}}
+<section class="box" id="week" aria-labelledby="events-h">
+<div class="box-head">
+<div>
+<h2 id="events-h">Events in this feed</h2>
+<p class="hint">Select events, then hide or unhide them.</p>
+{{- if .Busy}}
+<p class="hint" role="status">busy, try again</p>
+{{- end}}
+</div>
+<nav class="week-nav" aria-label="Week">
+<a class="button icon" href="/mappings/{{.ID}}/filters?week={{.Prev}}" aria-label="Previous week"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 2L4 7l5 5"/></svg></a>
+<span class="week-label">{{.Label}}</span>
+<a class="button icon" href="/mappings/{{.ID}}/filters?week={{.Next}}" aria-label="Next week"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 2l5 5-5 5"/></svg></a>
+<a class="button" href="/mappings/{{.ID}}/filters">Today</a>
+</nav>
+</div>
+{{- if .Error}}
+<p class="form-error" role="alert">{{.Error}}</p>
+{{- else}}
+<form class="week" hx-post="/mappings/{{.ID}}/hides?week={{.Week}}" hx-target="#week" hx-swap="outerHTML">
+<div class="week-scroll">
+<div class="week-grid" style="--hours: {{.Grid.HourCount}}">
+<div class="wk wk-head">
+<span></span>
+{{- range .Grid.Days}}
+<div class="day-head{{if .Weekend}} weekend{{end}}"><span class="dow">{{.Name}}</span><span class="num">{{.Num}}</span></div>
+{{- end}}
+</div>
+<div class="wk all-day">
+<span class="all-day-label">All day</span>
+{{- range .Grid.AllDay}}
+{{template "week-event" .}}
+{{- end}}
+</div>
+<div class="wk timed">
+<div class="hours">
+{{- range .Grid.Hours}}
+<span style="--at: {{.At}}">{{.Label}}</span>
+{{- end}}
+</div>
+{{- range .Grid.Days}}
+<div class="day">
+{{- range .Events}}
+{{template "week-event" .}}
+{{- end}}
+</div>
+{{- end}}
+</div>
+</div>
+</div>
+<div class="week-bar">
+<div class="week-actions">
+<span class="selected-count"></span>
+<button type="submit" class="primary" name="action" value="hide">Hide</button>
+<button type="submit" class="act-series" name="action" value="series">Hide whole series</button>
+<button type="submit" class="act-unhide" name="action" value="unhide">Unhide</button>
+<button type="reset">Clear</button>
+</div>
+<div class="legend">
+<span><span class="swatch is-shown"></span>Copied</span>
+<span><span class="swatch is-manual"></span>Hidden by you</span>
+<span><span class="swatch is-rule"></span>Hidden by a rule</span>
+</div>
+<label class="show-hidden"><input type="checkbox" id="show-hidden" checked hx-preserve="true" hx-on:change="if (!this.checked) this.form.querySelectorAll('.ev:not(.is-shown) input:checked').forEach(i => i.checked = false)"> Show hidden events</label>
+</div>
+</form>
+{{- end}}
+</section>
+{{- end}}
+
+{{define "week-event" -}}
+{{- if eq .Status "rule" -}}
+<div class="ev is-rule" title="Hidden by rule {{.Rule}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
+<span class="ev-title">{{.Title}}</span><span class="ev-time">{{.Rule}}</span>
+</div>
+{{- else -}}
+<label class="ev is-{{.Status}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
+<input type="checkbox" name="event" value="{{.Value}}" class="visually-hidden{{if .Recurring}} recurring{{end}}{{if eq .Status "manual"}} hidden-by-you{{end}}">
+<span class="ev-title">{{.Title}}</span>
+{{- if .Time}}<span class="ev-time">{{.Time}}</span>{{end}}
+{{- if eq .Status "manual"}}<span class="visually-hidden">, hidden by you</span>{{end}}
+</label>
+{{- end -}}
+{{- end}}

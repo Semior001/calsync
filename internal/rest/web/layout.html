@@ -22,7 +22,7 @@
 </header>
 {{- end}}
 <main>
-{{if .User}}{{template "index" .}}{{else}}{{template "login" .}}{{end}}
+{{if .Filters}}{{template "filters" .Filters}}{{else if .Rule}}{{template "rule" .Rule}}{{else if .User}}{{template "index" .}}{{else}}{{template "login" .}}{{end}}
 </main>
 <footer class="site-footer">
 <span>calsync {{.Version}}</span>

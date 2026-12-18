@@ -1,0 +1,110 @@
+{{define "rule" -}}
+<section class="filters">
+<div class="filters-head">
+<a class="back" href="/mappings/{{.ID}}/filters"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 2L4 7l5 5"/></svg>Filters for {{.Host}}</a>
+<h1>{{if .RuleID}}Edit rule{{else}}New rule{{end}}</h1>
+</div>
+<div class="rule-layout">
+<form class="box rule-form" id="rule-form" hx-post="/mappings/{{.ID}}/rules{{with .RuleID}}/{{.}}{{end}}" hx-target="#rule-error" hx-swap="outerHTML" hx-indicator="find button[type=submit]">
+<h2>Rule</h2>
+<label class="rule-name-field">Name <input type="text" name="name" value="{{.Name}}" required></label>
+<div class="rule-match">
+<span>Hide events that match</span>
+<select name="match" aria-label="Match">
+<option value="all"{{if ne .Match "any"}} selected{{end}}>all</option>
+<option value="any"{{if eq .Match "any"}} selected{{end}}>any</option>
+</select>
+<span>of these conditions:</span>
+</div>
+<ol class="conditions" id="conditions">
+{{- range .Conditions}}
+{{template "rule-condition" .}}
+{{- end}}
+</ol>
+{{template "add-condition" .Add}}
+<p class="rule-sentence" id="rule-sentence">{{.Sentence}}</p>
+{{template "rule-error" ""}}
+<div class="form-actions">
+<button type="submit" class="primary"><span class="spinner" aria-hidden="true"></span>Save rule</button>
+<a class="button" href="/mappings/{{.ID}}/filters">Cancel</a>
+{{- if .RuleID}}
+<button type="button" class="danger" hx-delete="/mappings/{{.ID}}/rules/{{.RuleID}}" hx-confirm="Delete this rule?" hx-target="#rule-error" hx-swap="outerHTML">Delete rule</button>
+{{- end}}
+</div>
+</form>
+<section class="box rule-preview" aria-labelledby="preview-h">
+<div class="box-head"><h2 id="preview-h">Preview</h2></div>
+<div id="rule-preview" hx-post="/mappings/{{.ID}}/rules/preview" hx-trigger="load, change[!target.classList.contains('cond-field')] from:#rule-form, rule-changed from:body" hx-include="#rule-form" aria-live="polite">
+<p class="box-empty">Loading the feed...</p>
+</div>
+</section>
+</div>
+</section>
+{{- end}}
+
+{{define "rule-condition" -}}
+<li class="condition">
+<span class="joiner" aria-hidden="true"></span>
+<select name="cond-{{.I}}-field" class="cond-field" aria-label="Field" hx-get="/mappings/{{.ID}}/rules/condition?i={{.I}}" hx-target="closest li" hx-swap="outerHTML">
+{{- range .Fields}}
+<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+{{- end}}
+</select>
+<select name="cond-{{.I}}-op" aria-label="Operator">
+{{- range .Ops}}
+<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+{{- end}}
+</select>
+{{- if eq .Field "title"}}
+<input type="text" name="cond-{{.I}}-value" aria-label="Text" value="{{.Value}}" placeholder="text" class="cond-text">
+{{- else if eq .Field "length"}}
+<input type="number" name="cond-{{.I}}-value" aria-label="Amount" value="{{.Value}}" min="0" step="1" class="cond-amount">
+<select name="cond-{{.I}}-unit" aria-label="Unit">
+{{- range .Units}}
+<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+{{- end}}
+</select>
+{{- else}}
+<select name="cond-{{.I}}-value" aria-label="Value">
+{{- range .Values}}
+<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+{{- end}}
+</select>
+{{- end}}
+<button type="button" class="icon" aria-label="Remove condition" hx-on:click="this.closest('li').remove(); htmx.trigger(document.body, 'rule-changed')"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 3l8 8M11 3l-8 8"/></svg></button>
+</li>
+{{- with .Add}}
+{{template "add-condition" .}}
+{{- end}}
+{{- end}}
+
+{{define "add-condition" -}}
+<button type="button" class="add-condition" id="add-condition" hx-get="/mappings/{{.ID}}/rules/condition?i={{.Next}}&amp;add=1" hx-target="#conditions" hx-swap="beforeend"{{if .OOB}} hx-swap-oob="true"{{end}}><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>Add condition</button>
+{{- end}}
+
+{{define "rule-error" -}}
+<div id="rule-error">{{if .}}<p class="form-error" role="alert">{{.}}</p>{{end}}</div>
+{{- end}}
+
+{{define "rule-preview" -}}
+<p class="rule-sentence" id="rule-sentence" hx-swap-oob="true">{{.Sentence}}</p>
+{{- if .Error}}
+<p class="form-error" role="alert">{{.Error}}</p>
+{{- else if .Message}}
+<p class="box-empty">{{.Message}}</p>
+{{- else}}
+<p class="preview-count">Hides {{.Count}} of {{.Total}} {{if eq .Total 1}}event{{else}}events{{end}} in the next 7 days</p>
+{{- if .Items}}
+<ul class="preview-list">
+{{- range .Items}}
+<li><span class="preview-title">{{.Title}}</span><span class="preview-when">{{.When}}, {{.Meta}}</span></li>
+{{- end}}
+</ul>
+{{- else}}
+<p class="box-empty">This rule hides nothing in the next 7 days.</p>
+{{- end}}
+{{- if .More}}
+<p class="preview-more"><span>and {{.More}} more</span><a href="/mappings/{{.ID}}/filters?week={{.Week}}">See in week view</a></p>
+{{- end}}
+{{- end}}
+{{- end}}

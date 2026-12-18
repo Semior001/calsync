@@ -37,6 +37,8 @@ var pages = template.Must(template.ParseFS(webFS, "web/*.html"))
 type page struct {
 	User, CSRF, Version string
 	Rows                []row
+	Filters             *filtersPage // set on the filters page of a mapping
+	Rule                *rulePage    // set on the rule builder
 }
 
 // row is the data of one mapping row.
@@ -47,6 +49,7 @@ type row struct {
 	Pending                                 bool
 	Busy                                    bool   // the sync queue was full
 	Error                                   string // failure of the last action on the row
+	Rules                                   int    // rule count for the Filters badge
 }
 
 // form is the data of the add-mapping form.
@@ -75,7 +78,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.User, p.CSRF = sess.Email, s.csrfToken(sess)
-	p.Rows = lo.Map(ms, func(m store.Mapping, _ int) row { return s.row(m) })
+	p.Rows = lo.Map(ms, func(m store.Mapping, _ int) row { return s.row(r.Context(), m) })
 	s.render(w, r, http.StatusOK, "layout", p)
 }
 
@@ -169,7 +172,7 @@ func (s *Server) createMapping(w http.ResponseWriter, r *http.Request, sess sess
 	}
 
 	// the form container is emptied; the row is appended to the table out of band
-	s.render(w, r, http.StatusOK, "created", s.triggeredRow(m))
+	s.render(w, r, http.StatusOK, "created", s.triggeredRow(ctx, m))
 }
 
 // pickCalendar returns the calendar chosen in f, creating it when asked;
@@ -205,7 +208,7 @@ func (s *Server) getMapping(w http.ResponseWriter, r *http.Request, sess session
 	if !ok {
 		return
 	}
-	s.render(w, r, http.StatusOK, "row", s.row(m))
+	s.render(w, r, http.StatusOK, "row", s.row(r.Context(), m))
 }
 
 // syncMapping triggers a sync and renders the row, pending or busy.
@@ -214,7 +217,7 @@ func (s *Server) syncMapping(w http.ResponseWriter, r *http.Request, sess sessio
 	if !ok {
 		return
 	}
-	s.render(w, r, http.StatusOK, "row", s.triggeredRow(m))
+	s.render(w, r, http.StatusOK, "row", s.triggeredRow(r.Context(), m))
 }
 
 // deleteMapping removes the mapping and its events and renders nothing, so
@@ -226,7 +229,7 @@ func (s *Server) deleteMapping(w http.ResponseWriter, r *http.Request, sess sess
 	}
 	if err := s.Syncer.Delete(r.Context(), m.ID); err != nil {
 		slog.WarnContext(r.Context(), "delete mapping", "mapping", m.ID, "error", err)
-		rw := s.row(m)
+		rw := s.row(r.Context(), m)
 		rw.Error = "Could not delete the imported events, try again."
 		if errors.Is(err, mirror.ErrAccessRevoked) {
 			rw.Error = mirror.MsgAccessRevoked + " to delete."
@@ -273,19 +276,31 @@ func (s *Server) form(ctx context.Context, gc *gcal.Client, f form) form {
 	return f
 }
 
-// row makes the row data of m; the feed is shown by host only, since the
-// URL often carries a secret token.
-func (s *Server) row(m store.Mapping) row {
-	rw := row{ID: m.ID, CalendarName: m.CalendarName, LastSync: "never", LastError: m.LastError, Note: m.Note,
-		Pending: s.Syncer.Pending(m.ID)}
-	if u, err := url.Parse(string(m.ICSURL)); err == nil {
-		rw.Host = u.Hostname()
+// row makes the row data of m. A failure to count the rules only drops the
+// badge, so the row still renders.
+func (s *Server) row(ctx context.Context, m store.Mapping) row {
+	rw := row{ID: m.ID, Host: feedHost(m), CalendarName: m.CalendarName, LastSync: "never", LastError: m.LastError,
+		Note: m.Note, Pending: s.Syncer.Pending(m.ID)}
+	rules, err := s.Store.Rules(ctx, m.ID)
+	if err != nil {
+		slog.WarnContext(ctx, "count rules", "mapping", m.ID, "error", err)
 	}
+	rw.Rules = len(rules)
 	if !m.LastSync.IsZero() {
 		rw.LastSync = ago(m.LastSync, time.Now())
 		rw.LastSyncAt = m.LastSync.UTC().Format(time.DateTime + " UTC")
 	}
 	return rw
+}
+
+// feedHost is the host of m's feed; the feed is shown by host only, since
+// the URL often carries a secret token.
+func feedHost(m store.Mapping) string {
+	u, err := url.Parse(string(m.ICSURL))
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // ago tells how long before now t was, in the coarsest unit that fits;
@@ -308,8 +323,8 @@ func ago(t, now time.Time) string {
 }
 
 // triggeredRow triggers a sync of m and makes its row, pending or busy.
-func (s *Server) triggeredRow(m store.Mapping) row {
-	rw := s.row(m)
+func (s *Server) triggeredRow(ctx context.Context, m store.Mapping) row {
+	rw := s.row(ctx, m)
 	rw.Pending = s.Syncer.Trigger(m.ID)
 	rw.Busy = !rw.Pending
 	return rw

@@ -140,6 +140,22 @@ func TestServer_Index(t *testing.T) {
 		assert.Contains(t, b, testEmail)
 		assert.Contains(t, b, "v-test")
 	})
+
+	t.Run("filters link with rule count", func(t *testing.T) {
+		e := newEnv(t, "https://calsync.example.com")
+		e.users(t)
+		none := e.mapping(t, testEmail, "cal-none", "No rules")
+		two := e.mapping(t, testEmail, "cal-two", "Two rules")
+		e.rule(t, two.ID, "Free", true)
+		e.rule(t, two.ID, "Off", false)
+
+		resp := e.do(t, e.req(t, http.MethodGet, "/", testEmail, nil))
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		b := body(t, resp)
+		assert.Contains(t, b, `<a class="button" href="/mappings/`+none.ID+`/filters">Filters</a>`)
+		assert.Contains(t, b, `<a class="button" href="/mappings/`+two.ID+`/filters">Filters<span class="badge">2</span></a>`,
+			"disabled rules count too")
+	})
 }
 
 func TestServer_NewForm(t *testing.T) {
@@ -548,6 +564,20 @@ func TestServer_StaticSpinnerReducedMotion(t *testing.T) {
 	}
 }
 
+func TestServer_StaticActionLinkAligned(t *testing.T) {
+	e := newEnv(t, "https://calsync.example.com")
+	resp := e.do(t, httptest.NewRequest(http.MethodGet, "/static/style.css", http.NoBody))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	css := body(t, resp)
+
+	// the Filters link is an inline-flex control like the buttons, so it
+	// needs the same alignment and row height
+	rules := regexp.MustCompile(`(?m)^[^{}\n]*\.actions \.button[^{]*\{[^}]*\}`).FindAllString(css, -1)
+	require.NotEmpty(t, rules)
+	assert.Contains(t, strings.Join(rules, "\n"), "vertical-align: middle")
+	assert.Contains(t, strings.Join(rules, "\n"), "height: var(--control-row)")
+}
+
 func TestServer_StaticTextContrast(t *testing.T) {
 	e := newEnv(t, "https://calsync.example.com")
 	resp := e.do(t, httptest.NewRequest(http.MethodGet, "/static/style.css", http.NoBody))
@@ -576,9 +606,10 @@ func TestServer_StaticTextContrast(t *testing.T) {
 		return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
 	}
 
-	// text sits on the page, a panel or an error tint; --on-accent only on
-	// the accent of primary buttons
-	backgrounds := []string{tokens["ground"], tokens["surface"], tokens["error-tint"]}
+	// text sits on the page, a panel, an error tint or a week view event;
+	// --on-accent only on the accent of primary buttons
+	backgrounds := []string{tokens["ground"], tokens["surface"], tokens["error-tint"],
+		tokens["event-tint"], tokens["you-tint"], tokens["rule-tint"]}
 	decls := regexp.MustCompile(`(?:^|[\s;{])color:\s*([^;}]+)`).FindAllStringSubmatch(css, -1)
 	require.NotEmpty(t, decls)
 	for _, d := range decls {
@@ -653,6 +684,16 @@ func TestRowTemplate(t *testing.T) {
 		assert.Contains(t, b, `hx-sync="closest tr:replace" hx-disabled-elt="#mapping-m1 button">`+spinner+`<svg`,
 			"delete aborts and queues the row's polls, so a poll cannot swap out the button mid-delete")
 		assert.NotContains(t, b, "hx-indicator", "buttons get htmx-request themselves")
+	})
+
+	t.Run("filters link", func(t *testing.T) {
+		var buf bytes.Buffer
+		require.NoError(t, pages.ExecuteTemplate(&buf, "row", row{ID: "m1"}))
+		assert.Contains(t, buf.String(), `<a class="button" href="/mappings/m1/filters">Filters</a>`, "no badge without rules")
+
+		buf.Reset()
+		require.NoError(t, pages.ExecuteTemplate(&buf, "row", row{ID: "m1", Rules: 2}))
+		assert.Contains(t, buf.String(), `<a class="button" href="/mappings/m1/filters">Filters<span class="badge">2</span></a>`)
 	})
 
 	t.Run("last sync title", func(t *testing.T) {

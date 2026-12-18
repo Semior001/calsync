@@ -20,11 +20,18 @@
   --ok: #1F7A4A;
   --error: #B3261E;
   --error-tint: #FDF3F2;
+  --event-tint: #E8EEFA;
+  --event-line: #9FB3E3;
+  --you-tint: #FFF4E5;
+  --you-line: #C98A2E;
+  --rule-tint: #EEF0F3;
+  --rule-line: #8A93A0;
   --radius: 6px;
   --radius-panel: 10px;
   --control: 44px;
   --control-row: 36px;
   --width: 1040px;
+  --hour: 48px;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -106,7 +113,7 @@ button.icon .spinner { position: absolute; inset: 0; margin: auto; background: v
   .spinner { animation-duration: 1.5s; }
 }
 
-input[type=url], input[type=text], select {
+input[type=url], input[type=text], input[type=number], select {
   width: 100%;
   height: var(--control);
   padding: 0 12px;
@@ -188,6 +195,8 @@ th { font-size: 13px; font-weight: 500; color: var(--muted); background: var(--g
    text, so without this it sits higher than its neighbour */
 .actions button { height: var(--control-row); padding: 0 12px; vertical-align: middle; }
 .actions button.icon { padding: 0; }
+.actions .button { height: var(--control-row); padding: 0 12px; vertical-align: middle; }
+.badge { min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--event-tint); color: var(--accent); font-size: 12px; font-weight: 600; line-height: 20px; text-align: center; }
 
 /* the connector shows the sync state: solid green synced, moving dashes
    syncing, broken red error */
@@ -290,3 +299,135 @@ main.message { justify-content: center; align-items: center; }
 .message-card h1 { font-size: 22px; }
 .message-card p { margin: 0; color: var(--muted); }
 .message-card .button { margin-top: 8px; }
+
+/* filters page */
+.filters { display: flex; flex-direction: column; gap: 24px; }
+.filters-head { display: flex; flex-direction: column; gap: 8px; }
+.back { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; min-height: var(--control); font-size: 14px; text-decoration: none; }
+.filters-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.filters-title h1 { font-size: 28px; }
+.filters-title .host { color: var(--muted); }
+.filters-title svg { stroke: var(--muted); }
+.filters-head .lead { margin: 0; max-width: 70ch; }
+
+.box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-panel); overflow: hidden; }
+.box-head { padding: 16px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.box-head h2 { font-size: 18px; }
+.box-head .hint { margin-top: 4px; }
+.box-head .button, .rule-row .button { height: var(--control-row); padding: 0 12px; }
+.box-empty { margin: 0; padding: 16px 20px; color: var(--muted); }
+.box > .form-error { margin: 16px 20px; }
+
+.rule-row { padding: 4px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.rule-row:last-child { border-bottom: 0; }
+.rule-toggle { flex: 1 1 320px; min-width: 0; min-height: var(--control); display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.rule-toggle input, .show-hidden input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.rule-text { display: flex; flex-direction: column; min-width: 0; }
+.rule-name { font-weight: 500; }
+.rule-summary, .rule-count { font-size: 14px; color: var(--muted); }
+
+.week-nav { display: flex; align-items: center; gap: 8px; }
+.week-nav .button { height: var(--control-row); padding: 0 12px; }
+.week-nav .icon { width: var(--control-row); padding: 0; }
+.week-label { min-width: 150px; text-align: center; font-weight: 500; }
+
+/* the bar comes after the grid in the source, so the counter of checked
+   events is complete where it is shown, and is moved on top by order */
+.week { display: flex; flex-direction: column; counter-reset: selected; }
+input[name=event]:checked { counter-increment: selected; }
+.week-bar { order: -1; min-height: var(--control); padding: 4px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.week-actions { display: none; align-items: center; gap: 8px; flex-wrap: wrap; }
+.week-actions button { height: var(--control-row); padding: 0 12px; }
+.week-actions .act-series, .week-actions .act-unhide { display: none; }
+.selected-count { margin-right: 4px; font-size: 14px; font-weight: 500; }
+.selected-count::after { content: counter(selected) " selected"; }
+.week:has(input[name=event]:checked) .week-actions { display: flex; }
+.week:has(input[name=event]:checked) .legend { display: none; }
+.week:has(input.recurring:checked) .act-series { display: inline-flex; }
+.week:has(input.hidden-by-you:checked) .act-unhide { display: inline-flex; }
+.legend { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.legend > span { display: flex; align-items: center; gap: 6px; }
+.swatch { width: 14px; height: 10px; border: 1px solid; border-radius: 3px; }
+.show-hidden { min-height: var(--control); display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; }
+.week:has(#show-hidden:not(:checked)) .ev:not(.is-shown) { display: none; }
+
+.week-scroll { overflow-x: auto; }
+.week-grid { min-width: 760px; padding: 0 12px 12px 0; }
+.wk { display: grid; grid-template-columns: 56px repeat(7, minmax(0, 1fr)); }
+.wk-head { border-bottom: 1px solid var(--line); }
+.day-head { padding: 10px 0; border-left: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; }
+.day-head .dow { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+.day-head .num { font-size: 20px; font-weight: 500; }
+.day-head.weekend { color: var(--muted); }
+.all-day { min-height: 37px; padding: 6px 0; border-bottom: 1px solid var(--line); grid-auto-rows: 24px; row-gap: 4px; }
+.all-day-label { grid-column: 1; grid-row: 1; padding-right: 8px; font-size: 12px; line-height: 24px; text-align: right; color: var(--muted); }
+.timed { padding-top: 8px; }
+.hours { position: relative; height: calc(var(--hours) * var(--hour)); }
+.hours span { position: absolute; right: 8px; top: calc(var(--at) * var(--hour) - 7px); font-size: 12px; line-height: 14px; color: var(--muted); }
+.day {
+  position: relative;
+  height: calc(var(--hours) * var(--hour));
+  border-left: 1px solid var(--line);
+  background: repeating-linear-gradient(to bottom, var(--line) 0, var(--line) 1px, transparent 1px, transparent var(--hour));
+}
+
+/* an event is a checkbox styled as a block; rule-hidden ones are not
+   selectable and have no checkbox */
+.ev {
+  position: relative;
+  overflow: hidden;
+  padding: 0 6px;
+  border: 1px solid;
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  font-size: 12px;
+  line-height: 14px;
+  color: var(--ink);
+  cursor: pointer;
+}
+/* overlapping events share the day by --slot of --slots, 2px apart */
+.day .ev { position: absolute; left: calc(3px + (100% - 4px) / var(--slots, 1) * var(--slot, 0)); width: calc((100% - 4px) / var(--slots, 1) - 2px); top: calc(var(--top) * var(--hour)); height: calc(var(--len) * var(--hour)); min-height: 16px; padding: 1px 6px; }
+.all-day .ev { margin: 0 3px; line-height: 22px; white-space: nowrap; }
+.ev-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.ev-time { white-space: nowrap; }
+.ev.is-shown, .swatch.is-shown { background: var(--event-tint); border-color: var(--event-line); }
+.ev.is-manual, .swatch.is-manual { background: var(--you-tint); border-color: var(--you-line); border-style: dashed; }
+.ev.is-rule, .swatch.is-rule { background: var(--rule-tint); border-color: var(--rule-line); border-style: dashed; }
+.ev.is-rule { color: var(--muted); cursor: default; }
+.ev:has(input:checked), .ev:has(input:focus-visible) { z-index: 2; outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* rule builder */
+.rule-layout { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
+.rule-form { flex: 999 1 560px; min-width: 0; padding: 20px; display: flex; flex-direction: column; gap: 20px; }
+.rule-form h2 { font-size: 18px; }
+.rule-name-field { display: flex; flex-direction: column; gap: 6px; max-width: 360px; font-size: 14px; font-weight: 500; }
+.rule-match { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rule-match select, .condition select { width: auto; }
+.conditions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.condition { padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.condition .cond-text { width: 180px; }
+.condition .cond-amount { width: 80px; }
+.condition button.icon { margin-left: auto; }
+/* the joiner follows the match select and the row order, so adding,
+   removing and switching all/any need no request */
+.joiner { width: 40px; font-size: 13px; text-align: right; color: var(--muted); }
+.joiner::before { content: "and"; }
+.rule-form:has(select[name=match] option[value=any]:checked) .joiner::before { content: "or"; }
+.condition:first-child .joiner::before,
+.rule-form:has(select[name=match] option[value=any]:checked) .condition:first-child .joiner::before { content: "Where"; }
+.add-condition { align-self: flex-start; border-style: dashed; border-color: var(--field); }
+.rule-sentence { margin: 0; padding: 12px 14px; border-radius: 8px; background: var(--event-tint); color: var(--accent-hover); font-size: 14px; }
+.rule-form .form-actions { padding-top: 16px; border-top: 1px solid var(--line); }
+button.danger { margin-left: auto; border-color: transparent; background: transparent; color: var(--error); }
+button.danger:hover { background: var(--error-tint); color: var(--error); }
+
+.rule-preview { flex: 1 1 320px; min-width: 0; }
+.preview-count { margin: 0; padding: 12px 20px; border-bottom: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+.preview-list { list-style: none; margin: 0; padding: 0; }
+.preview-list li { padding: 10px 20px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
+.preview-title { font-size: 14px; font-weight: 500; }
+.preview-when { font-size: 13px; color: var(--muted); }
+.preview-more { margin: 0; padding: 12px 20px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 14px; color: var(--muted); }
+#rule-preview > .form-error { margin: 16px 20px; }
