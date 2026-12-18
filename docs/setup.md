@@ -87,8 +87,32 @@ Compose fails to start when a required variable is missing. The database
 lives in the `data` volume at `/data/calsync.db`. The container runs as
 UID 1000, which owns `/data`.
 
+Back up `/data`. A lost database loses the mapping IDs. A mapping added
+again then imports a second set of copies, and calsync never deletes the
+old set. After a loss, delete the old calendar or its events before you
+add the mapping again.
+
 calsync serves plain HTTP. Put it behind a proxy that terminates TLS: the
 session cookie is only marked `Secure` when `URL` is `https`.
+
+## Upgrade to hashed event UIDs
+
+The version with migration `0003` imports events under a hashed UID (see
+"Import by iCalUID" in `docs/design.md`). No operator action is needed.
+
+- The first sync after the upgrade imports every mapping again and replaces
+  all copies.
+- Event IDs change, so calendar clients download the events again.
+- Old and new copies show side by side until that sync finishes.
+- A sync stopped midway, for example by rate limits, leaves duplicates. The
+  next complete run removes them.
+- A rollback to the previous version needs no action. That version keeps
+  the hashed copies until a feed changes. Then it replaces them with
+  feed-UID copies, again with duplicates until the sync finishes.
+- An upgrade again after a rollback does not run `0003` again. A mapping
+  whose feed changed during the rollback keeps its feed-UID copies until
+  the feed changes again. To replace them now, delete the mapping and add
+  it again.
 
 ## Updater entry
 

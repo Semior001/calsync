@@ -34,6 +34,25 @@ Events are written with `events.import`. Google upserts an imported event by
 its `iCalUID`, so a repeat sync updates the copy and does not duplicate it.
 calsync stores no event IDs: Google is the record of what exists.
 
+A copy's `iCalUID` is not the feed UID but `Target.ICalUID(feed UID)`: the
+first 20 characters of the lowercase base32hex sha256 of
+`<mapping ID>/<feed UID>`. The mapping ID is in the hash, so two instances
+with separate databases on one calendar never share an `iCalUID`. Neither
+can then overwrite or delete the copies of the other. Google
+derives the event ID from the `iCalUID`. Exchange UIDs have about 112
+characters. A copy under the feed UID gets an ID of 181 characters for a
+master and 198 for an exception. InYourFace fails the whole account sync on
+such IDs.
+`events.import` rejects a client-set `id`, so a shorter `iCalUID` is the
+only fix. With the hash, a master ID has 33 characters and an exception ID
+at most 50. calsync computes the hash again on every sync, so it still
+stores no IDs. A change to the hash gives every copy a new identity. It
+needs a migration that clears the feed state, like `0003`. Without it, a
+feed that is unchanged keeps the old copies until the feed changes.
+
+Errors and log lines name the feed UID. `DeleteEvents` errors name the
+hashed `iCalUID`, since a listed copy has no feed UID.
+
 Every imported event carries a private extended property
 `calsync-mapping=<mapping ID>`, the tag. calsync lists and deletes only
 events with its own mapping's tag. Events that a user or another app adds to
@@ -42,17 +61,42 @@ the calendar are never deleted.
 ## Collision guards
 
 `events.import` with a UID that already exists overwrites that event and
-puts the tag on it. A later sync could then delete it. Three guards stop
-calsync from taking over events it did not create:
+puts the tag on it. A later sync could then delete it. calsync imports under
+the hashed UID, so only this mapping's copies carry it. Three guards keep
+calsync apart from events it did not create:
 
 1. One mapping per calendar. `calendar_id` is UNIQUE in the store, and the
    add form disables calendars that already have a mapping. Two feeds
    therefore never fight over one calendar.
 2. UID check. Before the import of a UID that this mapping has not tagged
-   yet, calsync looks it up with `events.list?iCalUID=`. When any event with
-   that UID is untagged or tagged by another mapping, calsync skips the UID
-   and its overrides. The row then shows "N events skipped: UID already in
-   calendar". The note stays while the feed is unchanged.
+   yet, calsync looks up the feed UID with `events.list?iCalUID=`. A feed
+   event can already be in the calendar, for example as an Outlook invite.
+   When any event with the feed UID is untagged or tagged by another
+   mapping, calsync skips the UID and its overrides, so the event is not
+   duplicated. The row then shows "N events skipped: UID already in
+   calendar". The note stays while the feed is unchanged. calsync's own
+   copies from before the hashed UID carry this mapping's tag, so they never
+   cause a skip. Limits:
+   - A second calsync instance on the same calendar, for example a local
+     `task run`, imports its own copies. The UID check does not catch it,
+     so the calendar shows duplicates. Neither instance changes or deletes
+     the copies of the other, since the hash covers the mapping ID. This
+     holds only for instances with separate databases. An instance that runs
+     from a copy of the database shares the mapping IDs. It overwrites the
+     same copies, which carry the same tag. When either instance deletes
+     the mapping, the copies are deleted too. The other instance does not
+     bring them back until the feed changes, since its stored hash still
+     matches. Never point two instances at one calendar.
+   - A lost database loses the mapping IDs. A mapping added again gets a
+     new ID, so it imports a second set of copies. The UID check looks up
+     the feed UID, so it does not see the old copies. No mapping owns their
+     tag, so calsync never deletes them. Back up `/data`. After a loss,
+     delete the old calendar or its copies before you add the mapping
+     again.
+   - An invite with the feed UID that arrives after calsync imported its
+     copy is not detected. The copy has a different `iCalUID`, so both
+     show. This happens only in a calendar that gets invites, mostly the
+     primary calendar.
 3. The primary calendar is labelled "not recommended" in the add form, and
    the form defaults to a new calendar. A new calendar gets the time zone of
    the user's primary calendar, so floating feed times are read in the
@@ -75,11 +119,12 @@ For each mapping:
 6. Drop cancelled masters. Turn each cancelled override into an EXDATE of
    its master.
 7. Clear the stored `ETag`, `Last-Modified` and hash. Build the live set of
-   (UID, RECURRENCE-ID) pairs.
+   (hashed UID, RECURRENCE-ID) pairs.
 8. Delete each series that lost an override (see "Override reset").
 9. Import masters, then overrides. Overrides without a master in the feed
    are skipped (see "Rejected events" for events Google refuses).
-10. Delete tagged events whose UID is not in the feed.
+10. Delete tagged events whose `iCalUID` is not the hashed UID of a feed
+    event.
 11. Store `ETag`, `Last-Modified`, hash, sync time and the note of skipped
     events, and clear `last_error`. A sync that ends at step 3 or 4 keeps
     the stored note, since the applied feed is the same.
@@ -103,6 +148,9 @@ An event can parse and still be refused by Google. When an import gets a
 overrides, imports the rest and deletes removed events. The row then shows
 "N events skipped: rejected by Google". The note stays while the feed is
 unchanged. A skipped event that was imported before keeps its old copy.
+An exception: a copy from before the hashed UID carries the feed UID. When
+its event is skipped on the first sync after the upgrade, step 10 deletes
+that copy.
 
 Other import errors still fail the sync: `401`, `403`, `404`, `5xx`, rate
 limits after the retries, and a timeout. They are not about one event.
@@ -131,6 +179,12 @@ A feed that only swaps them keeps the earlier winner.
 
 A stored hash from an older version, or from before an `Event` field change,
 never matches. Each mapping then imports its feed once more.
+
+Migration `0003` clears `ETag`, `Last-Modified` and hash of every mapping
+once. The first sync after it imports each event under its hashed UID, and
+step 10 deletes the copies with the feed UID. Clearing only the hash is not
+enough: a feed that answers `304` ends the sync at step 3, before the hash
+check.
 
 An event with a year outside 0-9999 cannot be hashed. The whole feed then
 fails at the hash step on every tick, and nothing is deleted.
@@ -295,3 +349,16 @@ against the real API. Each one has a fallback:
 | `privateExtendedProperty` filtering works on imported events | list all events and filter in calsync |
 | `events.list` with `singleEvents=false` returns tagged exceptions as separate items with `recurringEventId` | list with `singleEvents=true` per tagged UID |
 | a rate-limited call answers 429, or 403 with `errors[].reason` `rateLimitExceeded` or `userRateLimitExceeded` | retry every 403 with a reason ending in `RateLimitExceeded` |
+
+The fake also models Google's event ID rule. Real data confirms this rule,
+so it is not an open assumption:
+
+- master: `_` plus the lowercase base32hex of the `iCalUID` bytes, no
+  padding
+- timed exception: the master ID plus `_` and the original start in UTC,
+  as `20060102T150405Z`
+- all-day exception: the master ID plus `_` and the original date, as
+  `20060102`
+
+Real data also confirmed that `events.import` rejects a client-set `id`
+("Invalid resource id value").

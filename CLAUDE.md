@@ -18,8 +18,10 @@ sync when behaviour, options or deployment change.
   and parse into `ics.Event`, with TZID normalisation in `tz.go`.
   `ics.Hash` is the feed hash over parsed events.
 - `internal/gcal` - Calendar API client: calendars, import, tagged listing,
-  delete, rate-limit retry. Owns the tag key and the EXDATE /
-  `originalStartTime` rendering.
+  delete, rate-limit retry. Owns the tag key, the EXDATE /
+  `originalStartTime` rendering and the iCalUID hash
+  (`gcal.Target.ICalUID`, over mapping ID and feed UID): copies are imported
+  and matched by the hash. Only the UID guard looks up the feed UID.
 - `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger`,
   `SyncMapping`, `Delete`. Sync semantics live here, not in `rest`.
   `newCalendar` is the one place that builds a Calendar client;
@@ -39,6 +41,13 @@ sync when behaviour, options or deployment change.
 - Only events tagged with the mapping's ID are deleted. A change to listing
   or deleting must keep that scope and the UID guard (`docs/design.md`,
   "Collision guards").
+- The UID guard (`ByUID` in `mirror.apply`) looks up the feed UID on
+  purpose: it finds feed events already in the calendar, for example
+  Outlook invites. Do not switch it to `Target.ICalUID`.
+- `gcal.Target.ICalUID` decides the identity of every copy. It hashes the
+  mapping ID with the feed UID. A change to it needs a migration that
+  clears the feed state, like `0003` (`docs/design.md`, "Import by
+  iCalUID").
 - A parse failure must fail the whole feed: skipping an event deletes its
   copy.
 - Do not add a field calsync does not import (`DTSTAMP`, attendees) to
@@ -70,7 +79,11 @@ sync when behaviour, options or deployment change.
   `httptest.Server`. Point a client at it with `Options()`; inject errors
   with `Fail` or `Inject` (status, reason, query match, count). `gcal`, `mirror` and `rest` tests use it; there are no mocks
   of our own types. The fake encodes assumptions about Google listed in
-  `docs/design.md`; change both together.
+  `docs/design.md`; change both together. It derives the ID of an imported
+  event from the `iCalUID` like Google does; `AddEvent` events keep `evtN`.
+  Copies carry `Target.ICalUID(uid)`, not the feed UID: in `mirror` tests
+  use `env.icalUID(uid)`, `env.copies(uid)` and `env.importBody(uid)`,
+  which hash with the env's mapping ID.
 - ICS parsing: fixtures in `internal/ics/testdata/*.ics`, one per case
   (recurrence, overrides, cancelled, all-day, time zones, Windows TZIDs).
 - Fetch and Google OAuth endpoints are faked with `httptest`.
