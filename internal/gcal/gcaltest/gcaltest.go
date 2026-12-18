@@ -175,9 +175,6 @@ func (s *Server) listCalendars(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("minAccessRole") == "writer" && c.AccessRole != "writer" && c.AccessRole != "owner" {
 			continue
 		}
-		if c.Hidden && r.URL.Query().Get("showHidden") != "true" {
-			continue
-		}
 		items = append(items, c)
 	}
 

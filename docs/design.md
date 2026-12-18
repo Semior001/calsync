@@ -6,11 +6,8 @@ the sync rules and why they are so. The code is in `internal/mirror` (sync),
 
 ## Parts
 
-- One binary, three commands. `calsync serve` runs the SQLite store, the
+- One binary, one command: `calsync serve`. It runs the SQLite store, the
   sync loop and the HTTP server, all bound to the signal context.
-  `calsync login` and `calsync sync` are the CLI mode for devices (see
-  "CLI sync"). The rest of this section and the sections up to "CLI sync"
-  describe `serve`.
 - A mapping is one ICS URL and one Google calendar, owned by the user who
   added it. Each sync acts with the owner's stored refresh token.
 - The sync loop is one goroutine. It syncs all mappings at start and on each
@@ -283,125 +280,6 @@ adds. Private and LAN addresses stay allowed, so LAN feeds work. This is
 accepted because only allowlisted users can add URLs. A feed body is capped
 at 10 MiB and a fetch at one minute.
 
-## CLI sync
-
-Some feeds carry event names only when fetched from a corporate device. A
-server cannot reach them, so each device runs `calsync sync` from cron. It
-reads a YAML config, syncs every feed once and exits. The code is in
-`cmd/syncfeeds`, `cmd/login`, `internal/config`, `internal/desktopauth` and
-`mirror.Once`. The parse, the tagged listing, the empty-feed guard and the
-apply steps are the same code as in `serve`.
-
-### Stateless run
-
-A device keeps no database. Google is the only state, as in "Import by
-iCalUID". Compared with "Sync steps":
-
-- step 3: the feed is fetched in full, without `ETag` or `Last-Modified`;
-- step 4: the feed is parsed, but no hash is computed or stored, so an
-  unchanged feed is applied again;
-- step 7 and 11: nothing is stored. A sync stopped halfway is repaired by
-  the next run, since every run applies the feed in full.
-
-The cost is more Calendar API calls per run. An event deleted by hand in
-Google comes back on the next run.
-
-### Tag namespace
-
-CLI events get the tag `calsync-mapping=cli-<feed id>`. A `serve` mapping
-ID is hex, and `l` and `i` are not hex digits, so a CLI tag never equals a
-`serve` ID. A CLI run never lists or deletes the events of a `serve`
-mapping, and the reverse. The UID check (guard 2) treats each side's events
-as tagged by another mapping.
-
-### Calendar by name
-
-A feed names its calendar. `sync` matches only secondary calendars with
-access role `owner`, not primary. The list includes calendars the user hid
-(`showHidden`), or a hidden calendar would be created again. So a name never
-targets the primary calendar or a calendar shared read-only or with "Make
-changes to events", which is guard 3 for the CLI. A calendar shared with
-"Make changes and manage sharing" also has access role `owner` for the
-sharee, so it can match. Deletes stay scoped to the `cli-` tag, so the
-owner's events are safe, but the feed's events land in that calendar. When
-no owned calendar has the name, `sync` creates one in the primary
-calendar's time zone, before the feed is fetched: a feed whose first fetch
-fails still leaves an empty calendar. Floating feed times are read in the
-resolved calendar's own zone. Two owned calendars with the same name fail
-that feed: calsync cannot tell which one is meant.
-
-### Deadline and lock
-
-Each feed syncs under its own 15-minute deadline, as a `serve` sync does.
-The token refresh, the calendar list, the feed fetch and every Calendar
-call of that feed share it. The Calendar client is built per feed for this
-reason: a token source keeps the context it was built with. The cost is one
-token refresh and one calendar list per feed.
-
-A run takes a non-blocking file lock, `<token file>.lock` with mode 0600. A
-run that finds it held logs a warning and exits 0. The lock file is never
-removed: a waiting run would then lock the deleted file while a new run
-locks a fresh one. The feeds of one run sync
-one after another. The lock and the `cli-` namespace together stand in for
-`Syncer.mu`: no two syncs touch the same tag at once.
-
-A failed feed does not stop the others. The run returns all feed errors,
-each prefixed with the feed ID, and exits 1. A cancelled run stops after
-the current feed, whose error already carries the cancellation. A revoked refresh token
-(`invalid_grant`) stops the run at once, since every feed would fail the
-same way, and asks to run `calsync login` again.
-
-### Sign-in
-
-`calsync login` uses the installed-app OAuth flow. It listens on
-`127.0.0.1:<random port>`, prints the consent URL and waits for the
-redirect to `/callback`. It uses state and PKCE (S256), asks for the
-calendar scope only, with offline access and forced consent. A callback
-with a wrong state gets 400 and does not end the wait; other paths get 404,
-since browsers also request `/favicon.ico`. The callback page only says to
-return to the terminal: it is written before the code exchange, which runs
-under a 1-minute deadline. Login fails when the calendar scope is not
-granted or Google returns no refresh token. The token goes to a JSON file
-with mode 0600, written to a temp file and renamed.
-
-This needs an OAuth client of type "Desktop app". A "Web application"
-client allows only its registered redirect URIs.
-
-### Config errors
-
-Feed URLs are `redact.Secret`, as in `serve`. Config errors refer to a feed
-by its ID or position. A YAML error is cut down to its line numbers: yaml
-quotes the offending value, a whole unknown key or an alias name, and any
-of them may be a URL. `login` loads the same config, so it needs valid
-feeds too.
-
-### Guard 1 per device
-
-Within one config file, feed IDs and calendar names are unique, so guard 1
-holds for one device. calsync cannot check it across devices, nor between a
-device and the `serve` add form. The operator guide asks for one set of
-IDs and calendar names per device. Guard 2 still protects the events when
-this rule is broken.
-
-### Stateless edge cases
-
-Without stored state, some changes leave events behind or block a feed.
-The remedy in each case is to delete the calendar in Google.
-
-- A feed removed from the config leaves its `cli-<id>` events in place.
-  Nothing purges them.
-- A feed emptied on purpose fails every run on the empty-feed guard.
-- A feed `id` renamed while its calendar stays makes guard 2 skip every UID
-  as owned by `cli-<old id>`. The skipped-count note is logged at Warn
-  level, so this is visible.
-- A calendar renamed in Google is not found by name. The next run creates a
-  new calendar, and the old one keeps stale events.
-- A same-named calendar shared with manage rights counts as owned, see
-  "Calendar by name".
-- A lost `calendars.insert` response, or a crash after the insert, can
-  leave two owned calendars with one name. That feed then fails every run
-  until one of them is deleted.
-
 ## Unverified Calendar API assumptions
 
 The tests run against `internal/gcal/gcaltest`, a fake of the Calendar API.
@@ -416,5 +294,4 @@ against the real API. Each one has a fallback:
 | importing a UID again after it was deleted brings it back | import with a bumped SEQUENCE |
 | `privateExtendedProperty` filtering works on imported events | list all events and filter in calsync |
 | `events.list` with `singleEvents=false` returns tagged exceptions as separate items with `recurringEventId` | list with `singleEvents=true` per tagged UID |
-| a calendar created with `calendars.insert` is listed by `calendarList.list` with access role `owner` | match by a calendar ID kept in a file next to the token |
 | a rate-limited call answers 429, or 403 with `errors[].reason` `rateLimitExceeded` or `userRateLimitExceeded` | retry every 403 with a reason ending in `RateLimitExceeded` |

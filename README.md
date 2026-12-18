@@ -70,14 +70,6 @@ sign-in callback. The host can stay on an intranet.
 [`docs/setup.md`](docs/setup.md) describes the Google Cloud setup, the
 configuration and a Docker Compose deployment.
 
-## Sync from a device
-
-Some feeds carry event names only when fetched from a corporate device. For
-them, calsync has a CLI mode with no server and no database. `calsync
-login` signs in once, and cron runs `calsync sync`. It copies the feeds
-listed in a YAML file into Google calendars that it finds or creates by
-name, then exits. [`docs/setup.md`](docs/setup.md) describes the setup.
-
 ## More documentation
 
 - [`docs/setup.md`](docs/setup.md): Google Cloud setup, configuration,

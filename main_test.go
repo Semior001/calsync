@@ -24,7 +24,7 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"LOG_LEVEL", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "URL", "SESSION_SECRET",
-		"ALLOWED_EMAILS", "LISTEN", "DB_PATH", "SYNC_INTERVAL", "CONFIG",
+		"ALLOWED_EMAILS", "LISTEN", "DB_PATH", "SYNC_INTERVAL",
 	} {
 		t.Setenv(k, "")
 		require.NoError(t, os.Unsetenv(k))
@@ -129,8 +129,6 @@ func TestRun_Errors(t *testing.T) {
 		{name: "serve without url", args: without("--url"), flagsErr: flags.ErrRequired},
 		{name: "serve without session secret", args: without("--session-secret"), flagsErr: flags.ErrRequired},
 		{name: "serve without allowed emails", args: without("--allowed-emails"), flagsErr: flags.ErrRequired},
-		{name: "login without config", args: []string{"login"}, flagsErr: flags.ErrRequired},
-		{name: "sync without config", args: []string{"sync"}, flagsErr: flags.ErrRequired},
 	}
 
 	for _, tt := range tests {
@@ -152,26 +150,6 @@ func TestRun_Errors(t *testing.T) {
 	}
 }
 
-func TestRun_LoginFromEnv(t *testing.T) {
-	clearEnv(t)
-	path := filepath.Join(t.TempDir(), "absent.yml")
-	t.Setenv("CONFIG", path)
-	prevLogger := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(prevLogger) })
-
-	// a missing config fails before the sign-in starts
-	var stdout strings.Builder
-	var opts options
-	err := run(t.Context(), []string{"login"}, &opts, &stdout, io.Discard)
-	var code cmd.ErrCode
-	require.ErrorAs(t, err, &code)
-	assert.Equal(t, cmd.ExitUsage, code)
-
-	assert.Equal(t, path, opts.Login.Config)
-	assert.Same(t, &stdout, opts.Login.Stdout)
-	assert.NotNil(t, opts.Login.Context)
-}
-
 func TestRun_Help(t *testing.T) {
 	clearEnv(t)
 	tests := []struct {
@@ -181,10 +159,6 @@ func TestRun_Help(t *testing.T) {
 	}{
 		{name: "top level", args: []string{"--help"}, want: "serve"},
 		{name: "serve", args: []string{"serve", "--help"}, want: "--allowed-emails"},
-		{name: "login listed", args: []string{"--help"}, want: "  login  sign in"},
-		{name: "login", args: []string{"login", "--help"}, want: "--config"},
-		{name: "sync listed", args: []string{"--help"}, want: "  sync   copy the ICS feeds"},
-		{name: "sync", args: []string{"sync", "--help"}, want: "--config"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
