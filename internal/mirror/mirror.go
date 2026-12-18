@@ -336,16 +336,17 @@ func (t target) listTagged(ctx context.Context, events []ics.Event) ([]gcal.Even
 func (t target) apply(ctx context.Context, events []ics.Event, tagged []gcal.Event) (skipped, rejected int, err error) {
 	masters, overrides := splitEvents(ctx, t.MappingID, events)
 
+	// keyed by the hashed UID, the one Google lists for our copies
 	live := make(map[instance]bool, len(masters)+len(overrides))
 	for _, ev := range masters {
-		live[instance{uid: ev.UID}] = true
+		live[instance{uid: t.ICalUID(ev.UID)}] = true
 	}
 	for _, ev := range overrides {
 		orig, err := gcal.OriginalStart(*ev.RecurrenceID, t.TimeZone)
 		if err != nil {
 			return 0, 0, fmt.Errorf("override %s: %w", ev.UID, err)
 		}
-		live[instance{uid: ev.UID, originalStart: orig}] = true
+		live[instance{uid: t.ICalUID(ev.UID), originalStart: orig}] = true
 	}
 
 	if err = t.resetSeries(ctx, live, tagged); err != nil {
@@ -357,7 +358,8 @@ func (t target) apply(ctx context.Context, events []ics.Event, tagged []gcal.Eve
 	// imported either
 	absent := map[string]bool{}
 	for _, ev := range masters {
-		if !ours[ev.UID] {
+		if !ours[t.ICalUID(ev.UID)] {
+			// an invite from the feed already in the calendar carries the feed UID
 			existing, err := t.gc.ByUID(ctx, t.CalendarID, ev.UID)
 			if err != nil {
 				return 0, 0, fmt.Errorf("check uid: %w", err)

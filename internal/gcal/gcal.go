@@ -3,6 +3,8 @@ package gcal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base32"
 	"errors"
 	"fmt"
 	"net/http"
@@ -57,6 +59,16 @@ type Target struct {
 	CalendarID string
 	TimeZone   string
 	MappingID  string
+}
+
+// ICalUID is the iCalUID an event with feed UID uid is imported under by
+// the mapping of t. A short hash keeps Google's derived event ID short, and
+// salting it with MappingID keeps instances apart; see docs/design.md,
+// "Import by iCalUID".
+func (t Target) ICalUID(uid string) string {
+	sum := sha256.Sum256([]byte(t.MappingID + "/" + uid))
+	enc := base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:])
+	return strings.ToLower(enc[:20])
 }
 
 // NewClient makes a Client that sends requests through hc, which must
@@ -133,7 +145,7 @@ func (c *Client) Import(ctx context.Context, t Target, ev ics.Event) error {
 	}
 
 	ce := &calendar.Event{
-		ICalUID:            ev.UID,
+		ICalUID:            t.ICalUID(ev.UID),
 		Summary:            ev.Summary,
 		Description:        ev.Description,
 		Location:           ev.Location,

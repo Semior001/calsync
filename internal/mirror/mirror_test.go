@@ -226,6 +226,21 @@ func (e *env) byUID(uid string) []calendar.Event {
 	return res
 }
 
+// icalUID returns the iCalUID of the mapping's copy of feed UID uid.
+func (e *env) icalUID(uid string) string {
+	return gcal.Target{MappingID: e.m.ID}.ICalUID(uid)
+}
+
+// copies returns the events calsync imported for feed UID uid.
+func (e *env) copies(uid string) []calendar.Event {
+	return e.byUID(e.icalUID(uid))
+}
+
+// importBody matches the import request body of the copy of feed UID uid.
+func (e *env) importBody(uid string) string {
+	return `"iCalUID":"` + e.icalUID(uid) + `"`
+}
+
 func vcal(events ...string) string {
 	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//calsync//test//EN\r\n" + strings.Join(events, "") + "END:VCALENDAR\r\n"
 }
@@ -244,6 +259,12 @@ var (
 	seriesOverride = vevent("UID:series@test", "RECURRENCE-ID;TZID=Europe/Berlin:20261214T100000",
 		"DTSTART;TZID=Europe/Berlin:20261214T120000", "DTEND;TZID=Europe/Berlin:20261214T130000", "SUMMARY:Moved")
 )
+
+// tagFor returns the extended properties calsync puts on the copies of
+// mapping id.
+func tagFor(id string) *calendar.EventExtendedProperties {
+	return &calendar.EventExtendedProperties{Private: map[string]string{"calsync-mapping": id}}
+}
 
 func tagOf(ev calendar.Event) string {
 	if ev.ExtendedProperties == nil {
@@ -268,7 +289,7 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		for _, ev := range events {
 			assert.Equal(t, e.m.ID, tagOf(ev), ev.ICalUID)
 		}
-		assert.Equal(t, "a@test", events[0].ICalUID)
+		assert.Equal(t, e.icalUID("a@test"), events[0].ICalUID)
 		assert.Equal(t, []string{"RRULE:FREQ=WEEKLY;COUNT=4"}, events[1].Recurrence)
 		assert.Equal(t, "Moved", events[2].Summary)
 		assert.Equal(t, &calendar.EventDateTime{DateTime: "2026-12-14T09:00:00Z", TimeZone: "Europe/Berlin"}, events[2].OriginalStartTime)
@@ -399,7 +420,7 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		assert.Contains(t, m.LastError, "parse feed: ")
 		assert.Equal(t, `"v1"`, m.ETag)
 		assert.Equal(t, first.ContentHash, m.ContentHash)
-		assert.Len(t, e.byUID("a@test"), 1)
+		assert.Len(t, e.copies("a@test"), 1)
 	})
 
 	t.Run("unhashable feed fails and deletes nothing", func(t *testing.T) {
@@ -414,7 +435,7 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		assert.Contains(t, m.LastError, "hash events: encode event far@test: ")
 		assert.Equal(t, `"v1"`, m.ETag)
 		assert.Equal(t, first.ContentHash, m.ContentHash)
-		assert.Len(t, e.byUID("a@test"), 1)
+		assert.Len(t, e.copies("a@test"), 1)
 		assert.Equal(t, calls, e.eventCalls(), "no list, import or delete")
 	})
 
@@ -452,7 +473,7 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		assert.Empty(t, m.LastError)
 		events := e.events()
 		require.Len(t, events, 1)
-		assert.Equal(t, "a@test", events[0].ICalUID)
+		assert.Equal(t, e.icalUID("a@test"), events[0].ICalUID)
 	})
 
 	t.Run("untagged event with same uid skipped and untouched", func(t *testing.T) {
@@ -466,7 +487,8 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		require.Len(t, mine, 1)
 		assert.Equal(t, "Mine", mine[0].Summary)
 		assert.Empty(t, tagOf(mine[0]))
-		assert.Len(t, e.byUID("b@test"), 1)
+		assert.Empty(t, e.copies("a@test"))
+		assert.Len(t, e.copies("b@test"), 1)
 	})
 
 	t.Run("untagged event with other uid untouched", func(t *testing.T) {
@@ -478,22 +500,22 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		e.sync(t)
 
 		assert.Len(t, e.byUID("other@test"), 1)
-		assert.Empty(t, e.byUID("a@test"))
-		assert.Len(t, e.byUID("b@test"), 1)
+		assert.Empty(t, e.copies("a@test"))
+		assert.Len(t, e.copies("b@test"), 1)
 	})
 
 	t.Run("cancelled master deleted", func(t *testing.T) {
 		e := newEnv(t)
 		e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
 		e.sync(t)
-		require.Len(t, e.byUID("series@test"), 2)
+		require.Len(t, e.copies("series@test"), 2)
 
 		cancelled := strings.Replace(series, "SUMMARY:Series", "STATUS:CANCELLED", 1)
 		e.feed.set(vcal(single("a@test"), cancelled, seriesOverride), "")
 		m := e.sync(t)
 		assert.Empty(t, m.LastError)
-		assert.Empty(t, e.byUID("series@test"))
-		assert.Len(t, e.byUID("a@test"), 1)
+		assert.Empty(t, e.copies("series@test"))
+		assert.Len(t, e.copies("a@test"), 1)
 	})
 
 	t.Run("cancelled master never imported", func(t *testing.T) {
@@ -520,22 +542,100 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		assert.Empty(t, m.LastError)
 		events := e.events()
 		require.Len(t, events, 1)
-		assert.Equal(t, "a@test", events[0].ICalUID)
+		assert.Equal(t, e.icalUID("a@test"), events[0].ICalUID)
 	})
 
 	t.Run("override removed from feed re-imports the series without it", func(t *testing.T) {
 		e := newEnv(t)
-		e.feed.set(vcal(series, seriesOverride), "")
+		e.feed.set(vcal(series, seriesOverride, single("a@test")), "")
 		e.sync(t)
-		require.Len(t, e.events(), 2)
+		require.Len(t, e.copies("series@test"), 2)
+		masterID := e.copies("a@test")[0].Id
 
-		e.feed.set(vcal(series), "")
+		e.feed.set(vcal(series, single("a@test")), "")
 		m := e.sync(t)
 		assert.Empty(t, m.LastError)
-		events := e.events()
-		require.Len(t, events, 1)
-		assert.Nil(t, events[0].OriginalStartTime)
-		assert.Equal(t, "Series", events[0].Summary)
+		copies := e.copies("series@test")
+		require.Len(t, copies, 1)
+		assert.Nil(t, copies[0].OriginalStartTime)
+		assert.Equal(t, "Series", copies[0].Summary)
+		deletes := lo.Filter(e.cal.Calls(), func(c string, _ int) bool { return strings.HasPrefix(c, http.MethodDelete) })
+		assert.Len(t, deletes, 1, "only the series reset, the master deletes its override")
+		assert.Equal(t, masterID, e.copies("a@test")[0].Id, "other copies untouched")
+	})
+
+	t.Run("upgrade replaces feed-UID copies with hashed-UID copies", func(t *testing.T) {
+		e := newEnv(t)
+		tag := tagFor(e.m.ID)
+		master := e.cal.AddEvent(calID, calendar.Event{ICalUID: "series@test", Summary: "Series",
+			Recurrence: []string{"RRULE:FREQ=WEEKLY;COUNT=4"}, ExtendedProperties: tag,
+			Start: &calendar.EventDateTime{DateTime: "2026-12-07T10:00:00+01:00", TimeZone: "Europe/Berlin"},
+			End:   &calendar.EventDateTime{DateTime: "2026-12-07T11:00:00+01:00", TimeZone: "Europe/Berlin"}})
+		e.cal.AddEvent(calID, calendar.Event{ICalUID: "series@test", Summary: "Moved", RecurringEventId: master,
+			OriginalStartTime:  &calendar.EventDateTime{DateTime: "2026-12-14T09:00:00Z", TimeZone: "Europe/Berlin"},
+			ExtendedProperties: tag})
+		e.cal.AddEvent(calID, calendar.Event{ICalUID: "a@test", Summary: "a@test", ExtendedProperties: tag})
+		e.cal.AddEvent(calID, calendar.Event{ICalUID: "dropped@test", Summary: "Dropped", ExtendedProperties: tag})
+		e.feed.set(vcal(series, seriesOverride, single("a@test")), "")
+
+		m := e.sync(t)
+		assert.Empty(t, m.LastError)
+		assert.Empty(t, m.Note, "own feed-UID copies do not trip the guard")
+		for _, uid := range []string{"series@test", "a@test", "dropped@test"} {
+			assert.Empty(t, e.byUID(uid), "feed-UID copy of %s left", uid)
+		}
+		assert.Empty(t, e.copies("dropped@test"))
+		copies := e.copies("series@test")
+		require.Len(t, copies, 2)
+		assert.Nil(t, copies[0].OriginalStartTime)
+		assert.Equal(t, "Moved", copies[1].Summary)
+		assert.Equal(t, &calendar.EventDateTime{DateTime: "2026-12-14T09:00:00Z", TimeZone: "Europe/Berlin"}, copies[1].OriginalStartTime)
+		assert.Equal(t, copies[0].Id, copies[1].RecurringEventId)
+		assert.Len(t, e.copies("a@test"), 1)
+		assert.Len(t, e.events(), 3, "nothing duplicated")
+	})
+
+	// seedOld adds copies of single events as calsync tagged them before the
+	// hashed UID: under the feed UID
+	seedOld := func(e *env, uids ...string) {
+		tag := tagFor(e.m.ID)
+		for _, uid := range uids {
+			e.cal.AddEvent(calID, calendar.Event{ICalUID: uid, Summary: uid, ExtendedProperties: tag})
+		}
+	}
+
+	t.Run("upgrade stopped midway keeps the old copies until the next run", func(t *testing.T) {
+		e := newEnv(t)
+		seedOld(e, "a@test", "b@test")
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
+			gcaltest.Failure{Status: http.StatusInternalServerError, Body: e.importBody("b@test"), Times: 1})
+
+		require.Contains(t, e.sync(t).LastError, "import master: ")
+		assert.Len(t, e.byUID("a@test"), 1, "old copy kept")
+		assert.Len(t, e.byUID("b@test"), 1, "old copy kept")
+		assert.Len(t, e.copies("a@test"), 1, "new copy side by side")
+		assert.Empty(t, e.copies("b@test"))
+
+		assert.Empty(t, e.sync(t).LastError)
+		assert.Empty(t, e.byUID("a@test"))
+		assert.Empty(t, e.byUID("b@test"))
+		assert.Len(t, e.copies("a@test"), 1)
+		assert.Len(t, e.copies("b@test"), 1)
+		assert.Len(t, e.events(), 2, "nothing duplicated")
+	})
+
+	t.Run("upgrade deletes the old copy of a rejected event", func(t *testing.T) {
+		e := newEnv(t)
+		seedOld(e, "a@test", "bad@test")
+		e.feed.set(vcal(single("a@test"), single("bad@test")), "")
+		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
+			gcaltest.Failure{Status: http.StatusBadRequest, Body: e.importBody("bad@test")})
+
+		assert.Equal(t, "1 events skipped: rejected by Google", e.sync(t).Note)
+		assert.Empty(t, e.byUID("bad@test"), "documented loss: the feed-UID copy is not live")
+		assert.Empty(t, e.copies("bad@test"))
+		assert.Len(t, e.copies("a@test"), 1)
 	})
 
 	t.Run("master skipped by the guard skips its overrides", func(t *testing.T) {
@@ -548,17 +648,84 @@ func TestSyncer_SyncMapping(t *testing.T) {
 		mine := e.byUID("series@test")
 		require.Len(t, mine, 1)
 		assert.Equal(t, "Mine", mine[0].Summary)
-		assert.Len(t, e.byUID("a@test"), 1)
+		assert.Empty(t, e.copies("series@test"), "no master, no override")
+		assert.Len(t, e.copies("a@test"), 1)
 	})
 
 	t.Run("event of another mapping with same uid skipped", func(t *testing.T) {
 		e := newEnv(t)
 		e.cal.AddEvent(calID, calendar.Event{ICalUID: "a@test", Summary: "Other",
-			ExtendedProperties: &calendar.EventExtendedProperties{Private: map[string]string{"calsync-mapping": "other"}}})
+			ExtendedProperties: tagFor("other")})
 		e.feed.set(vcal(single("a@test")), "")
 
 		assert.Equal(t, "1 events skipped: UID already in calendar", e.sync(t).Note)
 		assert.Equal(t, "Other", e.byUID("a@test")[0].Summary)
+		assert.Empty(t, e.copies("a@test"))
+	})
+
+	t.Run("copy of another mapping under its own hash is left alone", func(t *testing.T) {
+		// a second instance with its own database imports under its own
+		// mapping ID, so each instance keeps its copies
+		e := newEnv(t)
+		other := gcal.Target{MappingID: "other"}
+		otherTag := tagFor("other")
+		otherID := e.cal.AddEvent(calID, calendar.Event{ICalUID: other.ICalUID("a@test"), Summary: "Other",
+			ExtendedProperties: otherTag})
+		otherMaster := e.cal.AddEvent(calID, calendar.Event{ICalUID: other.ICalUID("series@test"), Summary: "Other series",
+			Recurrence: []string{"RRULE:FREQ=WEEKLY;COUNT=4"}, ExtendedProperties: otherTag,
+			Start: &calendar.EventDateTime{DateTime: "2026-12-07T10:00:00+01:00", TimeZone: "Europe/Berlin"},
+			End:   &calendar.EventDateTime{DateTime: "2026-12-07T11:00:00+01:00", TimeZone: "Europe/Berlin"}})
+		otherOverride := e.cal.AddEvent(calID, calendar.Event{ICalUID: other.ICalUID("series@test"), Summary: "Other moved",
+			RecurringEventId:   otherMaster,
+			OriginalStartTime:  &calendar.EventDateTime{DateTime: "2026-12-14T09:00:00Z", TimeZone: "Europe/Berlin"},
+			ExtendedProperties: otherTag})
+		e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
+
+		assert.Empty(t, e.sync(t).Note)
+		copies := e.copies("a@test")
+		require.Len(t, copies, 1)
+		assert.Equal(t, e.m.ID, tagOf(copies[0]))
+		assert.Equal(t, "a@test", copies[0].Summary)
+		assert.Len(t, e.copies("series@test"), 2)
+
+		assertOther := func() {
+			others := e.byUID(other.ICalUID("a@test"))
+			require.Len(t, others, 1)
+			assert.Equal(t, otherID, others[0].Id)
+			assert.Equal(t, "other", tagOf(others[0]))
+			assert.Equal(t, "Other", others[0].Summary)
+
+			series := e.byUID(other.ICalUID("series@test"))
+			require.Len(t, series, 2)
+			assert.Equal(t, []string{otherMaster, otherOverride}, lo.Map(series, func(ev calendar.Event, _ int) string { return ev.Id }))
+			assert.Equal(t, []string{"Other series", "Other moved"}, lo.Map(series, func(ev calendar.Event, _ int) string { return ev.Summary }))
+			assert.Equal(t, []string{"other", "other"}, lo.Map(series, func(ev calendar.Event, _ int) string { return tagOf(ev) }))
+		}
+		assertOther()
+
+		// covers the tag scope of Delete, not the salt: Delete lists by tag,
+		// so the other copies survive whatever their iCalUID
+		t.Run("deleting this mapping keeps the other copy", func(t *testing.T) {
+			require.NoError(t, e.syncer.Delete(t.Context(), e.m.ID))
+			assert.Empty(t, e.copies("a@test"))
+			assert.Empty(t, e.copies("series@test"))
+			assertOther()
+		})
+	})
+
+	t.Run("copy under this mapping's hash is updated in place", func(t *testing.T) {
+		// an instance that runs from a copy of the database shares the
+		// mapping ID, so it overwrites the same copy under the same tag
+		e := newEnv(t)
+		id := e.cal.AddEvent(calID, calendar.Event{ICalUID: e.icalUID("a@test"), Summary: "Stale", ExtendedProperties: tagFor(e.m.ID)})
+		e.feed.set(vcal(single("a@test")), "")
+
+		assert.Empty(t, e.sync(t).Note)
+		copies := e.copies("a@test")
+		require.Len(t, copies, 1)
+		assert.Equal(t, id, copies[0].Id)
+		assert.Equal(t, "a@test", copies[0].Summary)
+		assert.Equal(t, e.m.ID, tagOf(copies[0]))
 	})
 
 	t.Run("empty feed with tagged events deletes nothing", func(t *testing.T) {
@@ -758,7 +925,7 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 					if name == "delete removed" {
 						uid = "a@test"
 					}
-					path += e.byUID(uid)[0].Id
+					path += e.copies(uid)[0].Id
 				}
 				e.cal.Inject(tt.method, path, tt.failure)
 
@@ -778,22 +945,22 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		feedA := vcal(series, seriesOverride, single("a@test"))
 		e.feed.set(feedA, `"a"`)
 		require.Empty(t, e.sync(t).LastError)
-		require.Len(t, e.byUID("series@test"), 2)
+		require.Len(t, e.copies("series@test"), 2)
 
 		// the override is gone, so the series is reset, and its import fails
 		e.feed.set(vcal(series, single("a@test")), `"b"`)
 		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
-			gcaltest.Failure{Status: http.StatusInternalServerError, Body: `"iCalUID":"series@test"`, Times: 1})
+			gcaltest.Failure{Status: http.StatusInternalServerError, Body: e.importBody("series@test"), Times: 1})
 		m := e.sync(t)
 		require.Contains(t, m.LastError, "import master: ")
-		require.Empty(t, e.byUID("series@test"), "reset deleted the series")
+		require.Empty(t, e.copies("series@test"), "reset deleted the series")
 		assert.Empty(t, m.ETag)
 		assert.Empty(t, m.ContentHash)
 
 		e.feed.set(feedA, `"a"`)
 		m = e.sync(t)
 		assert.Empty(t, m.LastError)
-		assert.Len(t, e.byUID("series@test"), 2, "series and override restored")
+		assert.Len(t, e.copies("series@test"), 2, "series and override restored")
 	})
 
 	t.Run("sync cancelled mid-apply is applied again when the old feed returns", func(t *testing.T) {
@@ -801,7 +968,7 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		feedA := vcal(series, seriesOverride, single("a@test"))
 		e.feed.set(feedA, `"a"`)
 		require.Empty(t, e.sync(t).LastError)
-		require.Len(t, e.byUID("series@test"), 2)
+		require.Len(t, e.copies("series@test"), 2)
 
 		// shutdown lands right after the reset deleted the series
 		e.feed.set(vcal(series, single("a@test")), `"b"`)
@@ -810,7 +977,7 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		ctx = context.WithValue(ctx, oauth2.HTTPClient,
 			&http.Client{Transport: &cancelTransport{method: http.MethodDelete, cancel: cancel}})
 		require.ErrorIs(t, e.syncer.SyncMapping(ctx, e.m.ID), context.Canceled, "error not recorded on a cancelled ctx")
-		require.Empty(t, e.byUID("series@test"), "reset deleted the series")
+		require.Empty(t, e.copies("series@test"), "reset deleted the series")
 		m := e.mapping(t, e.m.ID)
 		assert.Empty(t, m.ETag)
 		assert.Empty(t, m.ContentHash)
@@ -818,7 +985,7 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		e.feed.set(feedA, `"a"`)
 		m = e.sync(t)
 		assert.Empty(t, m.LastError)
-		assert.Len(t, e.byUID("series@test"), 2, "series and override restored")
+		assert.Len(t, e.copies("series@test"), 2, "series and override restored")
 	})
 
 	t.Run("event rejected by google is skipped and counted", func(t *testing.T) {
@@ -832,15 +999,15 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 			"DTSTART;TZID=Europe/Berlin:20261214T120000", "DTEND;TZID=Europe/Berlin:20261214T130000")
 		e.feed.set(vcal(bad, badOverride, single("a@test"), single("new@test")), "")
 		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
-			gcaltest.Failure{Status: http.StatusBadRequest, Reason: "timeRangeEmpty", Body: `"iCalUID":"bad@test"`})
+			gcaltest.Failure{Status: http.StatusBadRequest, Reason: "timeRangeEmpty", Body: e.importBody("bad@test")})
 
 		m := e.sync(t)
 		assert.Equal(t, "1 events skipped: rejected by Google", m.Note)
 		assert.NotEmpty(t, m.ContentHash)
-		assert.Len(t, e.byUID("a@test"), 1)
-		assert.Len(t, e.byUID("new@test"), 1, "events after the rejected one imported")
-		assert.Empty(t, e.byUID("gone@test"), "removed events deleted")
-		assert.Empty(t, e.byUID("bad@test"))
+		assert.Len(t, e.copies("a@test"), 1)
+		assert.Len(t, e.copies("new@test"), 1, "events after the rejected one imported")
+		assert.Empty(t, e.copies("gone@test"), "removed events deleted")
+		assert.Empty(t, e.copies("bad@test"))
 		imports := lo.Filter(e.cal.Calls(), func(c string, _ int) bool { return strings.HasSuffix(c, "/events/import") })
 		assert.Len(t, imports, 2+3, "the override of a rejected master is not sent")
 
@@ -851,11 +1018,11 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		e := newEnv(t)
 		e.feed.set(vcal(single("a@test"), single("b@test")), "")
 		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
-			gcaltest.Failure{Status: http.StatusInternalServerError, Body: `"iCalUID":"a@test"`})
+			gcaltest.Failure{Status: http.StatusInternalServerError, Body: e.importBody("a@test")})
 
 		m := e.sync(t)
 		assert.Contains(t, m.LastError, "import master: import event a@test: ")
-		assert.Empty(t, e.byUID("b@test"))
+		assert.Empty(t, e.copies("b@test"))
 	})
 
 	t.Run("guard and rejection notes joined", func(t *testing.T) {
@@ -863,7 +1030,7 @@ func TestSyncer_SyncMapping_Errors(t *testing.T) {
 		e.cal.AddEvent(calID, calendar.Event{ICalUID: "taken@test"})
 		e.feed.set(vcal(single("taken@test"), single("bad@test")), "")
 		e.cal.Inject(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import",
-			gcaltest.Failure{Status: http.StatusBadRequest, Body: `"iCalUID":"bad@test"`})
+			gcaltest.Failure{Status: http.StatusBadRequest, Body: e.importBody("bad@test")})
 
 		assert.Equal(t, "1 events skipped: UID already in calendar, 1 events skipped: rejected by Google", e.sync(t).Note)
 	})
@@ -947,7 +1114,7 @@ func TestSyncer_Delete(t *testing.T) {
 		e := newEnv(t)
 		e.cal.AddEvent(calID, calendar.Event{ICalUID: "mine@test"})
 		e.cal.AddEvent(calID, calendar.Event{ICalUID: "other@test",
-			ExtendedProperties: &calendar.EventExtendedProperties{Private: map[string]string{"calsync-mapping": "other"}}})
+			ExtendedProperties: tagFor("other")})
 		e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
 		e.sync(t)
 		require.Len(t, e.events(), 5)
@@ -971,7 +1138,7 @@ func TestSyncer_Delete(t *testing.T) {
 		e.cal.Fail(http.MethodDelete, "/calendar/v3/calendars/"+calID+"/events/"+id, http.StatusInternalServerError)
 
 		err := e.syncer.Delete(t.Context(), e.m.ID)
-		require.ErrorContains(t, err, "purge events: delete a@test: ")
+		require.ErrorContains(t, err, "purge events: delete "+e.icalUID("a@test")+": ")
 		_, err = e.store.Mapping(t.Context(), e.m.ID)
 		require.NoError(t, err)
 		assert.Len(t, e.events(), 1)
@@ -1191,7 +1358,7 @@ func TestTarget_ListTagged(t *testing.T) {
 		require.NoError(t, err)
 		tagged, err := newTarget(t, e).listTagged(t.Context(), events)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"a@test"}, lo.Map(tagged, func(ev gcal.Event, _ int) string { return ev.ICalUID }))
+		assert.Equal(t, []string{e.icalUID("a@test")}, lo.Map(tagged, func(ev gcal.Event, _ int) string { return ev.ICalUID }))
 	})
 }
 
