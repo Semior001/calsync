@@ -43,6 +43,7 @@ type Occurrence struct {
 	AllDay     bool
 	Status     Status
 	Rule       string // name of the rule that hides it, for StatusRule
+	Details    bool   // a series or occurrence detail is stored, even one the feed overrides
 }
 
 // Week is the feed of a mapping over seven days, with the filters applied
@@ -60,8 +61,8 @@ type Preview struct {
 }
 
 // cachedFeed is a feed split by splitEvents, with the time zone of its
-// calendar. Nothing writes to its events: filterEvents clips the slices it
-// appends to.
+// calendar. Nothing writes to its events: withDetails returns new slices
+// and filterEvents clips the slices it appends to.
 type cachedFeed struct {
 	// hash and tz identify an entry parsed from the stored body: the hash
 	// of the body and the stored calendar zone, '' when none
@@ -196,23 +197,22 @@ func (s *Syncer) Week(ctx context.Context, id string, start time.Time) (Week, er
 	if err != nil {
 		return Week{}, fmt.Errorf("load feed: %w", err)
 	}
-	rules, err := s.Store.Rules(ctx, id)
+	set, err := s.filterSet(ctx, id)
 	if err != nil {
-		return Week{}, fmt.Errorf("load rules: %w", err)
+		return Week{}, fmt.Errorf("load filters: %w", err)
 	}
-	hides, err := s.Store.Hides(ctx, id)
-	if err != nil {
-		return Week{}, fmt.Errorf("load hides: %w", err)
-	}
-	kept := filterEvents(f.masters, f.overrides, filter.Set{Rules: rules, Hides: hides}, f.loc)
+	// details first, as sync applies them, so title rules see the user's title
+	// sync logs skipped details; the week view shows the feed without them
+	masters, overrides, _ := withDetails(f.masters, f.overrides, set.Details, f.loc)
+	kept := filterEvents(masters, overrides, filter.Set{Rules: set.Rules, Hides: set.Hides}, f.loc)
 
-	// the split feed, not the filtered one: filterEvents only adds
+	// the detailed feed, not the filtered one: filterEvents only adds
 	// EXDATEs, and the instances they remove are shown with their status
 	from := time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, f.loc)
 	if start.IsZero() {
 		from = WeekStart(time.Now().In(f.loc))
 	}
-	insts, err := ics.Expand(slices.Concat(f.masters, f.overrides), from, from.AddDate(0, 0, 7), f.loc)
+	insts, err := ics.Expand(slices.Concat(masters, overrides), from, from.AddDate(0, 0, 7), f.loc)
 	if err != nil {
 		return Week{}, fmt.Errorf("expand events: %w", err)
 	}
@@ -227,6 +227,9 @@ func (s *Syncer) Week(ctx context.Context, id string, start time.Time) (Week, er
 		hidden[filter.Hide{UID: h.ev.UID, Key: key}] = h.reason
 	}
 	applied := lo.SliceToMap(kept.applied, func(h filter.Hide) (filter.Hide, bool) { return h, true })
+	detailed := lo.SliceToMap(set.Details, func(d filter.Detail) (filter.Hide, bool) {
+		return filter.Hide{UID: d.UID, Key: d.Key}, true
+	})
 	recurring := map[string]bool{}
 	for _, m := range f.masters {
 		recurring[m.UID] = recurring[m.UID] || len(m.RRules) > 0
@@ -234,7 +237,7 @@ func (s *Syncer) Week(ctx context.Context, id string, start time.Time) (Week, er
 
 	res := Week{From: from, Occurrences: make([]Occurrence, 0, len(insts)), Matches: map[string]int{}}
 	for _, in := range insts {
-		for _, r := range rules {
+		for _, r := range set.Rules {
 			if r.Matches(in.Event) {
 				res.Matches[r.ID]++
 			}
@@ -245,6 +248,7 @@ func (s *Syncer) Week(ctx context.Context, id string, start time.Time) (Week, er
 		if recurring[o.UID] {
 			o.Key = gcal.OriginalStart(in.Original, f.loc)
 		}
+		o.Details = detailed[filter.Hide{UID: o.UID}] || detailed[filter.Hide{UID: o.UID, Key: o.Key}]
 
 		r, ok := hidden[filter.Hide{UID: o.UID}]
 		if !ok && in.Event.RecurrenceID != nil {
@@ -263,15 +267,23 @@ func (s *Syncer) Week(ctx context.Context, id string, start time.Time) (Week, er
 	return res, nil
 }
 
-// Preview returns the instances of mapping id in [from, to) that rule
-// matches, whether or not other filters hide them, and the count of all
-// instances there. The rule may be unsaved; the caller validates it.
+// Preview returns the instances of mapping id in [from, to), with the
+// user's details filled in, that rule matches, whether or not other
+// filters hide them, and the count of all instances there. The rule may
+// be unsaved; the caller validates it.
 func (s *Syncer) Preview(ctx context.Context, id string, rule filter.Rule, from, to time.Time) (Preview, error) {
 	f, err := s.feed(ctx, id)
 	if err != nil {
 		return Preview{}, fmt.Errorf("load feed: %w", err)
 	}
-	insts, err := ics.Expand(slices.Concat(f.masters, f.overrides), from, to, f.loc)
+	details, err := s.Store.Details(ctx, id)
+	if err != nil {
+		return Preview{}, fmt.Errorf("load details: %w", err)
+	}
+	// details first, as sync applies them, so the rule sees the user's title
+	// sync logs skipped details
+	masters, overrides, _ := withDetails(f.masters, f.overrides, details, f.loc)
+	insts, err := ics.Expand(slices.Concat(masters, overrides), from, to, f.loc)
 	if err != nil {
 		return Preview{}, fmt.Errorf("expand events: %w", err)
 	}
@@ -279,4 +291,61 @@ func (s *Syncer) Preview(ctx context.Context, id string, rule filter.Rule, from,
 		Matches: lo.Filter(insts, func(in ics.Instance, _ int) bool { return rule.Matches(in.Event) }),
 		Total:   len(insts),
 	}, nil
+}
+
+// FeedEvent returns the feed event of mapping id with uid, without the
+// user's details: for an empty key the first master, otherwise the
+// override for the occurrence with key, taken from the feed or built from
+// the master as sync builds it for an occurrence detail. It reports false
+// when the feed has no such event or occurrence.
+func (s *Syncer) FeedEvent(ctx context.Context, id, uid, key string) (ics.Event, bool, error) {
+	f, err := s.feed(ctx, id)
+	if err != nil {
+		return ics.Event{}, false, fmt.Errorf("load feed: %w", err)
+	}
+	return f.event(uid, key)
+}
+
+// DetailedEvent returns the event FeedEvent returns, and that event with
+// details applied the way sync applies them: the occurrence detail merged
+// over the series detail.
+func (s *Syncer) DetailedEvent(ctx context.Context, id, uid, key string, details []filter.Detail) (feed, detailed ics.Event, ok bool, err error) {
+	f, err := s.feed(ctx, id)
+	if err != nil {
+		return ics.Event{}, ics.Event{}, false, fmt.Errorf("load feed: %w", err)
+	}
+	ev, ok, err := f.event(uid, key)
+	if err != nil || !ok {
+		return ics.Event{}, ics.Event{}, ok, err
+	}
+	// only the series and this occurrence, so withDetails builds no other override
+	ds := lo.Filter(details, func(d filter.Detail, _ int) bool { return d.UID == uid && (d.Key == "" || d.Key == key) })
+	if key == "" {
+		// a master alone has no occurrence detail to build, so nothing is skipped
+		masters, _, _ := withDetails([]ics.Event{ev}, nil, ds, f.loc)
+		return ev, masters[0], true, nil
+	}
+	_, overrides, _ := withDetails(nil, []ics.Event{ev}, ds, f.loc)
+	return ev, overrides[0], true, nil
+}
+
+// event returns the event of FeedEvent from f.
+func (f cachedFeed) event(uid, key string) (ics.Event, bool, error) {
+	m, ok := lo.Find(f.masters, func(m ics.Event) bool { return m.UID == uid })
+	if !ok {
+		return ics.Event{}, false, nil
+	}
+	if key == "" {
+		return m, true, nil
+	}
+	if o, ok := lo.Find(f.overrides, func(o ics.Event) bool {
+		return o.UID == uid && gcal.OriginalStart(*o.RecurrenceID, f.loc) == key
+	}); ok {
+		return o, true, nil
+	}
+	o, ok, err := occurrence(m, key, f.loc)
+	if err != nil {
+		return ics.Event{}, false, fmt.Errorf("build occurrence: %w", err)
+	}
+	return o, ok, nil
 }

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -226,6 +227,146 @@ func TestSyncer_Week(t *testing.T) {
 		assert.Contains(t, copies[0].Recurrence, "EXDATE:20261215T090000Z")
 	})
 
+	busy := vevent("UID:busy@test", "DTSTART:20261216T090000Z", "DTEND:20261216T100000Z", "SUMMARY:Busy")
+	busySeries := vevent("UID:series@test", "DTSTART;TZID=Europe/Berlin:20261207T100000",
+		"DTEND;TZID=Europe/Berlin:20261207T110000", "RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Busy")
+	byUID := func(w Week) map[string]Occurrence {
+		return lo.KeyBy(w.Occurrences, func(o Occurrence) string { return o.UID })
+	}
+
+	t.Run("user details fill the title and mark the occurrence", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busy, busySeries, single("a@test")), "")
+		e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch"})
+		e.detail(t, filter.Detail{UID: "series@test", Key: "2026-12-21T09:00:00Z", Summary: "Retro"})
+
+		w, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
+		require.NoError(t, err)
+		got := byUID(w)
+		require.Len(t, got, 3)
+		assert.Equal(t, Occurrence{UID: "busy@test", Title: "Lunch", Start: got["busy@test"].Start,
+			End: got["busy@test"].End, Status: StatusShown, Details: true}, got["busy@test"])
+		assert.Equal(t, "Busy", got["series@test"].Title)
+		assert.False(t, got["series@test"].Details, "the detail is for another occurrence")
+		assert.False(t, got["a@test"].Details)
+
+		w, err = e.syncer.Week(t.Context(), e.m.ID, day(21))
+		require.NoError(t, err)
+		require.Len(t, w.Occurrences, 1)
+		o := w.Occurrences[0]
+		assert.Equal(t, "2026-12-21T09:00:00Z", o.Key)
+		assert.Equal(t, "Retro", o.Title)
+		assert.True(t, o.Details)
+		assert.Equal(t, StatusShown, o.Status)
+		assert.Equal(t, time.Date(2026, 12, 21, 10, 0, 0, 0, berlin), o.Start)
+		assert.Equal(t, time.Date(2026, 12, 21, 11, 0, 0, 0, berlin), o.End)
+	})
+
+	t.Run("series detail marks every occurrence", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busySeries), "")
+		e.detail(t, filter.Detail{UID: "series@test", Summary: "Standup"})
+		e.detail(t, filter.Detail{UID: "series@test", Key: "2026-12-14T09:00:00Z", Summary: "Retro"})
+
+		for d, want := range map[int]string{7: "Standup", 14: "Retro", 21: "Standup"} {
+			w, err := e.syncer.Week(t.Context(), e.m.ID, day(d))
+			require.NoError(t, err)
+			require.Len(t, w.Occurrences, 1, "week of %d", d)
+			assert.Equal(t, want, w.Occurrences[0].Title, "week of %d", d)
+			assert.True(t, w.Occurrences[0].Details, "week of %d", d)
+		}
+	})
+
+	t.Run("marker on manually hidden occurrences", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busySeries), "")
+		e.detail(t, filter.Detail{UID: "series@test", Key: "2026-12-21T09:00:00Z", Summary: "Retro"})
+		e.hide(t, "series@test", "2026-12-21T09:00:00Z")
+
+		w, err := e.syncer.Week(t.Context(), e.m.ID, day(21))
+		require.NoError(t, err)
+		require.Len(t, w.Occurrences, 1)
+		o := w.Occurrences[0]
+		assert.Equal(t, StatusManual, o.Status)
+		assert.Equal(t, "2026-12-21T09:00:00Z", o.Key)
+		assert.True(t, o.Details)
+
+		e = newEnv(t)
+		e.feed.set(vcal(busySeries), "")
+		e.detail(t, filter.Detail{UID: "series@test", Summary: "Standup"})
+		e.hide(t, "series@test", "")
+
+		w, err = e.syncer.Week(t.Context(), e.m.ID, day(14))
+		require.NoError(t, err)
+		require.Len(t, w.Occurrences, 1)
+		o = w.Occurrences[0]
+		assert.Equal(t, StatusManual, o.Status)
+		assert.Empty(t, o.Key, "the key of the series hide")
+		assert.True(t, o.Details)
+	})
+
+	t.Run("marker for an occurrence detail on a feed override", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(series, seriesOverride), "")
+		e.detail(t, filter.Detail{UID: "series@test", Key: "2026-12-14T09:00:00Z", Location: "Room 1"})
+
+		w, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
+		require.NoError(t, err)
+		require.Len(t, w.Occurrences, 1)
+		assert.Equal(t, "Moved", w.Occurrences[0].Title, "the feed title is real, so it stays")
+		assert.True(t, w.Occurrences[0].Details)
+
+		w, err = e.syncer.Week(t.Context(), e.m.ID, day(21))
+		require.NoError(t, err)
+		require.Len(t, w.Occurrences, 1)
+		assert.False(t, w.Occurrences[0].Details, "only the occurrence of the detail")
+	})
+
+	t.Run("rules match the user title", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busy, single("a@test")), "")
+		e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch"})
+		r := e.addRule(t, title("lunch"))
+		busyRule := e.addRule(t, title("Busy"))
+
+		w, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{r.ID: 1}, w.Matches)
+		assert.NotContains(t, w.Matches, busyRule.ID, "the feed title does not match")
+		o := byUID(w)["busy@test"]
+		assert.Equal(t, StatusRule, o.Status)
+		assert.Equal(t, "Lunch", o.Title)
+		assert.True(t, o.Details, "a rule-hidden occurrence keeps its marker")
+
+		e.sync(t)
+		assert.Empty(t, e.copies("busy@test"), "sync hides what the week marks")
+		assert.Len(t, e.copies("a@test"), 1)
+	})
+
+	t.Run("cached feed unchanged by details", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busy, busySeries), "")
+		e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch", Description: "with Bob"})
+		e.detail(t, filter.Detail{UID: "series@test", Key: "2026-12-21T09:00:00Z", Summary: "Retro"})
+
+		for range 2 {
+			w, err := e.syncer.Week(t.Context(), e.m.ID, day(21))
+			require.NoError(t, err)
+			require.Len(t, w.Occurrences, 1, "the synthesized override is not added twice")
+			assert.Equal(t, "Retro", w.Occurrences[0].Title)
+		}
+
+		f, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		require.Equal(t, 1, e.feed.requestCount(), "cached")
+		assert.Empty(t, f.overrides, "no synthesized override in the cache")
+		require.Len(t, f.masters, 2)
+		for _, m := range f.masters {
+			assert.Equal(t, "Busy", m.Summary, m.UID)
+			assert.Empty(t, m.Description, m.UID)
+		}
+	})
+
 	t.Run("invalid stored rule does not fail the week", func(t *testing.T) {
 		e := newEnv(t)
 		e.feed.set(vcal(single("a@test")), "")
@@ -326,6 +467,15 @@ func TestSyncer_Week(t *testing.T) {
 		_, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
 		require.EqualError(t, err, "load feed: fetch feed: unexpected status 500")
 		assert.NotContains(t, err.Error(), "private-feed-token")
+	})
+	t.Run("details store error", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.execDB(t, `ALTER TABLE event_details RENAME TO broken`)
+
+		_, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
+		require.Error(t, err)
+		assert.True(t, strings.HasPrefix(err.Error(), "load filters: details: "), err.Error())
 	})
 }
 
@@ -626,6 +776,30 @@ func TestSyncer_Preview(t *testing.T) {
 	}
 }
 
+func TestSyncer_Preview_Details(t *testing.T) {
+	e := newEnv(t)
+	e.feed.set(vcal(vevent("UID:busy@test", "DTSTART:20261216T090000Z", "DTEND:20261216T100000Z", "SUMMARY:Busy"),
+		single("a@test")), "")
+	e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch"})
+	from := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+
+	p, err := e.syncer.Preview(t.Context(), e.m.ID, filter.Rule{Match: filter.MatchAll,
+		Conditions: []filter.Condition{{Field: filter.FieldTitle, Op: filter.OpContains, Value: "lunch"}}},
+		from, from.AddDate(0, 0, 7))
+	require.NoError(t, err)
+	assert.Equal(t, 2, p.Total)
+	require.Len(t, p.Matches, 1)
+	assert.Equal(t, "busy@test", p.Matches[0].Event.UID)
+	assert.Equal(t, "Lunch", p.Matches[0].Event.Summary)
+
+	e.execDB(t, `ALTER TABLE event_details RENAME TO broken`)
+	_, err = e.syncer.Preview(t.Context(), e.m.ID, filter.Rule{Match: filter.MatchAll,
+		Conditions: []filter.Condition{{Field: filter.FieldTitle, Op: filter.OpContains, Value: "lunch"}}},
+		from, from.AddDate(0, 0, 7))
+	require.Error(t, err)
+	assert.True(t, strings.HasPrefix(err.Error(), "load details: "), err.Error())
+}
+
 func TestWeekStart(t *testing.T) {
 	berlin, err := time.LoadLocation("Europe/Berlin")
 	require.NoError(t, err)
@@ -648,4 +822,128 @@ func TestWeekStart(t *testing.T) {
 			assert.Zero(t, got.Hour()*60+got.Minute())
 		})
 	}
+}
+
+func TestSyncer_FeedEvent(t *testing.T) {
+	e := newEnv(t)
+	e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
+	e.detail(t, filter.Detail{UID: "series@test", Summary: "Mine"})
+
+	tests := map[string]struct {
+		uid, key    string
+		wantOK      bool
+		wantSummary string
+		wantRecur   string // RecurrenceID.Time in UTC, empty for none
+	}{
+		"single":                 {uid: "a@test", wantOK: true, wantSummary: "a@test"},
+		"master":                 {uid: "series@test", wantOK: true, wantSummary: "Series"},
+		"override in the feed":   {uid: "series@test", key: "2026-12-14T09:00:00Z", wantOK: true, wantSummary: "Moved", wantRecur: "2026-12-14T09:00:00Z"},
+		"occurrence of a series": {uid: "series@test", key: "2026-12-21T09:00:00Z", wantOK: true, wantSummary: "Series", wantRecur: "2026-12-21T09:00:00Z"},
+		"not an instance":        {uid: "series@test", key: "2026-12-22T09:00:00Z"},
+		"key of a single event":  {uid: "a@test", key: "2026-12-16T09:00:00Z"},
+		"missing uid":            {uid: "missing@test"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ev, ok, err := e.syncer.FeedEvent(t.Context(), e.m.ID, tt.uid, tt.key)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantOK, ok)
+			if !ok {
+				return
+			}
+			assert.Equal(t, tt.wantSummary, ev.Summary, "the raw feed event, no details")
+			if tt.wantRecur == "" {
+				assert.Nil(t, ev.RecurrenceID)
+				return
+			}
+			require.NotNil(t, ev.RecurrenceID)
+			assert.Equal(t, tt.wantRecur, ev.RecurrenceID.Time.UTC().Format(time.RFC3339))
+		})
+	}
+
+	t.Run("stored body: the feed of the week view, no live fetch", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		e.feed.set(vcal(single("b@test")), "")
+		requests, calls := e.feed.requestCount(), len(e.cal.Calls())
+
+		ev, ok, err := e.syncer.FeedEvent(t.Context(), e.m.ID, "a@test", "")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, "a@test", ev.Summary)
+		_, ok, err = e.syncer.FeedEvent(t.Context(), e.m.ID, "b@test", "")
+		require.NoError(t, err)
+		assert.False(t, ok, "not synced yet, so not in the week view either")
+		assert.Equal(t, requests, e.feed.requestCount(), "no live fetch")
+		assert.Len(t, e.cal.Calls(), calls, "no google call")
+	})
+
+	t.Run("fetch error", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.fail(http.StatusInternalServerError)
+		_, _, err := e.syncer.FeedEvent(t.Context(), e.m.ID, "a@test", "")
+		require.Error(t, err)
+		assert.True(t, strings.HasPrefix(err.Error(), "load feed: "), err.Error())
+		assert.NotContains(t, err.Error(), feedPath)
+	})
+
+	t.Run("occurrence of a series that does not expand", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(vevent("UID:bad@test", "DTSTART:20261207T090000Z", "DTEND:20261207T100000Z",
+			"RRULE:FREQ=SOMETIMES", "SUMMARY:Busy")), "")
+		_, _, err := e.syncer.FeedEvent(t.Context(), e.m.ID, "bad@test", "2026-12-14T09:00:00Z")
+		require.Error(t, err)
+		assert.True(t, strings.HasPrefix(err.Error(), "build occurrence: "), err.Error())
+	})
+}
+
+func TestSyncer_DetailedEvent(t *testing.T) {
+	e := newEnv(t)
+	e.feed.set(vcal(single("a@test"), series, seriesOverride), "")
+	ds := []filter.Detail{
+		{UID: "series@test", Location: "Room 1", Description: "series"},
+		{UID: "series@test", Key: "2026-12-21T09:00:00Z", Description: "occurrence"},
+		{UID: "series@test", Key: "2026-12-28T09:00:00Z", Location: "other occurrence"},
+		{UID: "a@test", Location: "other event"},
+	}
+
+	t.Run("master gets the series detail", func(t *testing.T) {
+		feed, got, ok, err := e.syncer.DetailedEvent(t.Context(), e.m.ID, "series@test", "", ds)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Empty(t, feed.Location, "the feed event stays raw")
+		assert.Equal(t, "Room 1", got.Location)
+		assert.Equal(t, "series", got.Description)
+		assert.Nil(t, got.RecurrenceID)
+	})
+	t.Run("occurrence merges its detail over the series", func(t *testing.T) {
+		feed, got, ok, err := e.syncer.DetailedEvent(t.Context(), e.m.ID, "series@test", "2026-12-21T09:00:00Z", ds)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.NotNil(t, feed.RecurrenceID)
+		assert.Equal(t, "Room 1", got.Location)
+		assert.Equal(t, "occurrence", got.Description)
+		require.NotNil(t, got.RecurrenceID)
+		assert.Equal(t, "2026-12-21T09:00:00Z", got.RecurrenceID.Time.UTC().Format(time.RFC3339))
+	})
+	t.Run("override in the feed", func(t *testing.T) {
+		_, got, ok, err := e.syncer.DetailedEvent(t.Context(), e.m.ID, "series@test", "2026-12-14T09:00:00Z", ds)
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, "Moved", got.Summary)
+		assert.Equal(t, "Room 1", got.Location)
+	})
+	t.Run("missing event", func(t *testing.T) {
+		_, _, ok, err := e.syncer.DetailedEvent(t.Context(), e.m.ID, "missing@test", "", ds)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
+	t.Run("fetch error", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.fail(http.StatusInternalServerError)
+		_, _, _, err := e.syncer.DetailedEvent(t.Context(), e.m.ID, "a@test", "", nil)
+		require.Error(t, err)
+		assert.True(t, strings.HasPrefix(err.Error(), "load feed: "), err.Error())
+	})
 }
