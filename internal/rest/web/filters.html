@@ -43,6 +43,12 @@
 <div>
 <h2 id="events-h">Events in this feed</h2>
 <p class="hint">Select events, then hide or unhide them.</p>
+{{- with .LastSync}}
+<p class="hint last-sync">Last sync {{.}}</p>
+{{- end}}
+{{- with .SyncError}}
+<p class="form-error sync-error" role="alert">Last sync failed: {{.}}</p>
+{{- end}}
 {{- if .Busy}}
 <p class="hint" role="status">busy, try again</p>
 {{- end}}

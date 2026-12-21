@@ -30,6 +30,8 @@ type filtersPage struct {
 	Rules                  []ruleRow
 	Week, Prev, Next       string // Monday of the shown, previous and next week, YYYY-MM-DD
 	Label                  string // the shown week, "21 - 27 Dec 2026"
+	LastSync               string // "14:05", or "18 Dec 2026 14:05" before today; empty when never synced
+	SyncError              string // failure of the last sync, empty after a successful one
 	Error                  string // why the week could not be loaded
 	Busy                   bool   // the sync queue was full after a hide
 	Grid                   weekGrid
@@ -149,6 +151,25 @@ func (s *Server) filtersPage(ctx context.Context, m store.Mapping, week string) 
 		Next:  monday.AddDate(0, 0, 7).Format(time.DateOnly),
 		Label: weekLabel(monday),
 	}
+	if !m.LastSync.IsZero() {
+		// the week shows the feed of the last sync, so the time tells
+		// the user how fresh it is; the stored zone keeps it in the
+		// calendar zone also when the week failed
+		loc := monday.Location()
+		if m.CalendarTZ != "" {
+			l, lerr := time.LoadLocation(m.CalendarTZ)
+			switch {
+			case lerr != nil:
+				slog.WarnContext(ctx, "load calendar time zone", "mapping", m.ID, "tz", m.CalendarTZ, "error", lerr)
+			default:
+				loc = l
+			}
+		}
+		fp.LastSync = lastSyncLabel(m.LastSync.In(loc), time.Now())
+	}
+	// sync stores the body before apply, so after a failed apply the week
+	// is newer than the last sync time
+	fp.SyncError = m.LastError
 	if err != nil {
 		slog.WarnContext(ctx, "load week", "mapping", m.ID, "error", err)
 		fp.Error = feedError(err)
@@ -161,6 +182,16 @@ func (s *Server) filtersPage(ctx context.Context, m store.Mapping, week string) 
 		fp.Grid = newWeekGrid(wk)
 	}
 	return fp, nil
+}
+
+// lastSyncLabel is the time of at, with the date when at is not on the
+// day of now in the zone of at.
+func lastSyncLabel(at, now time.Time) string {
+	now = now.In(at.Location())
+	if at.Year() == now.Year() && at.YearDay() == now.YearDay() {
+		return at.Format("15:04")
+	}
+	return at.Format("2 Jan 2006 15:04")
 }
 
 // feedError is the page text for an error of the week or the preview;

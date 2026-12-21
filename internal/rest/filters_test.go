@@ -961,6 +961,112 @@ func TestServer_FiltersBusy(t *testing.T) {
 	assert.NotContains(t, body(t, resp), "busy, try again")
 }
 
+func TestServer_FiltersLastSync(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	page := func(t *testing.T, e *env, m store.Mapping) string {
+		t.Helper()
+		resp := e.do(t, e.req(t, http.MethodGet, "/mappings/"+m.ID+"/filters", testEmail, nil))
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return body(t, resp)
+	}
+
+	t.Run("never synced", func(t *testing.T) {
+		e := newEnv(t, "https://calsync.example.com")
+		e.users(t)
+		var status atomic.Int32
+		m := e.filtersMapping(t, testEmail, &status)
+		assert.NotContains(t, page(t, e, m), "Last sync")
+	})
+
+	t.Run("unchanged feed shows the time of the last sync", func(t *testing.T) {
+		e := newEnv(t, "https://calsync.example.com")
+		e.users(t)
+		var status atomic.Int32
+		m := e.filtersMapping(t, testEmail, &status)
+		require.NoError(t, e.srv.Syncer.SyncMapping(t.Context(), m.ID))
+		first, err := e.store.Mapping(t.Context(), m.ID)
+		require.NoError(t, err)
+
+		// back-date the first sync, so the unchanged second one must move it
+		at := time.Now().Add(-48 * time.Hour)
+		require.NoError(t, e.store.RecordSync(t.Context(), m.ID, store.SyncState{ContentHash: first.ContentHash,
+			LastSync: at, FiltersHash: first.FiltersHash, CalendarTZ: first.CalendarTZ}))
+		older := page(t, e, m)
+		assert.Contains(t, older, `<p class="hint last-sync">Last sync `+
+			lastSyncLabel(at.In(berlin), time.Now())+`</p>`)
+		assert.Contains(t, older, `Last sync `+at.In(berlin).Format("2 Jan 2006 15:04"), "older sync shows the date")
+
+		require.NoError(t, e.srv.Syncer.SyncMapping(t.Context(), m.ID))
+		second, err := e.store.Mapping(t.Context(), m.ID)
+		require.NoError(t, err)
+		require.Equal(t, first.ContentHash, second.ContentHash, "feed unchanged")
+		require.True(t, second.LastSync.After(at))
+		assert.Contains(t, page(t, e, second), `<p class="hint last-sync">Last sync `+
+			lastSyncLabel(second.LastSync.In(berlin), time.Now())+`</p>`)
+	})
+
+	t.Run("failed week shows the last sync in the calendar zone", func(t *testing.T) {
+		e := newEnv(t, "https://calsync.example.com")
+		e.users(t)
+		var status atomic.Int32
+		status.Store(http.StatusInternalServerError)
+		m := e.filtersMapping(t, testEmail, &status)
+		// 23:30 UTC is 00:30 the next day in Berlin
+		at := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC)
+		require.NoError(t, e.store.RecordSync(t.Context(), m.ID, store.SyncState{LastSync: at,
+			CalendarTZ: "Europe/Berlin"}))
+
+		got := page(t, e, m)
+		assert.Contains(t, got, "Could not load the feed: ")
+		assert.Contains(t, got, `<p class="hint last-sync">Last sync 2 Dec 2026 00:30</p>`)
+	})
+
+	t.Run("invalid stored zone falls back to the week zone", func(t *testing.T) {
+		e := newEnv(t, "https://calsync.example.com")
+		e.users(t)
+		var status atomic.Int32
+		status.Store(http.StatusInternalServerError)
+		m := e.filtersMapping(t, testEmail, &status)
+		at := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC)
+		require.NoError(t, e.store.RecordSync(t.Context(), m.ID, store.SyncState{LastSync: at,
+			CalendarTZ: "Nowhere/Zone"}))
+
+		assert.Contains(t, page(t, e, m), `<p class="hint last-sync">Last sync 1 Dec 2026 23:30</p>`)
+	})
+
+	t.Run("failed sync is shown", func(t *testing.T) {
+		e := newEnv(t, "https://calsync.example.com")
+		e.users(t)
+		var status atomic.Int32
+		m := e.filtersMapping(t, testEmail, &status)
+		require.NoError(t, e.srv.Syncer.SyncMapping(t.Context(), m.ID))
+		assert.NotContains(t, page(t, e, m), "Last sync failed")
+
+		require.NoError(t, e.store.RecordError(t.Context(), m.ID, "apply events: boom"))
+		assert.Contains(t, page(t, e, m), `<p class="form-error sync-error" role="alert">Last sync failed: apply events: boom</p>`)
+	})
+}
+
+func TestLastSyncLabel(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	now := time.Date(2026, 12, 21, 23, 30, 0, 0, time.UTC) // 00:30 on the 22nd in Berlin
+	tests := map[string]struct {
+		at   time.Time
+		want string
+	}{
+		"today":              {at: time.Date(2026, 12, 22, 0, 5, 0, 0, berlin), want: "00:05"},
+		"yesterday":          {at: time.Date(2026, 12, 21, 23, 55, 0, 0, berlin), want: "21 Dec 2026 23:55"},
+		"same day last year": {at: time.Date(2025, 12, 22, 9, 0, 0, 0, berlin), want: "22 Dec 2025 09:00"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, lastSyncLabel(tt.at, now))
+		})
+	}
+}
+
 func TestServer_RulePreview(t *testing.T) {
 	e := newEnv(t, "https://calsync.example.com")
 	e.users(t)
