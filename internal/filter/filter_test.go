@@ -1,6 +1,7 @@
 package filter
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -129,6 +130,105 @@ func TestSet_Validate(t *testing.T) {
 	t.Run("empty set", func(t *testing.T) {
 		require.NoError(t, Set{}.Validate())
 	})
+
+	t.Run("invalid detail", func(t *testing.T) {
+		s := Set{Details: []Detail{{UID: "u1", Summary: "ok"}, {UID: "u2", Key: "2026-12-18", Summary: " "}}}
+		err := s.Validate()
+		require.ErrorIs(t, err, errDetailEmpty)
+		assert.Contains(t, err.Error(), `detail "u2" "2026-12-18"`)
+	})
+}
+
+func TestDetail_Apply(t *testing.T) {
+	feed := ics.Event{UID: "u", Summary: "Busy"}
+	tests := []struct {
+		name   string
+		detail Detail
+		ev     ics.Event
+		want   ics.Event
+	}{
+		{"generic title replaced", Detail{Summary: "Lunch"}, feed, ics.Event{UID: "u", Summary: "Lunch"}},
+		{"generic title, other case and spaces", Detail{Summary: "Lunch"},
+			ics.Event{Summary: "  OUT of Office "}, ics.Event{Summary: "Lunch"}},
+		{"empty title replaced", Detail{Summary: "Lunch"}, ics.Event{}, ics.Event{Summary: "Lunch"}},
+		{"tentative replaced", Detail{Summary: "Lunch"}, ics.Event{Summary: "Tentative"}, ics.Event{Summary: "Lunch"}},
+		{"free replaced", Detail{Summary: "Lunch"}, ics.Event{Summary: "free"}, ics.Event{Summary: "Lunch"}},
+		{"working elsewhere replaced", Detail{Summary: "Lunch"},
+			ics.Event{Summary: "Working elsewhere"}, ics.Event{Summary: "Lunch"}},
+		{"real title kept", Detail{Summary: "Lunch"}, ics.Event{Summary: "Busy week review"},
+			ics.Event{Summary: "Busy week review"}},
+		{"no user title keeps generic", Detail{Location: "Room 1"}, feed,
+			ics.Event{UID: "u", Summary: "Busy", Location: "Room 1"}},
+		{"location fills empty", Detail{Location: "Room 1"}, ics.Event{Location: " "}, ics.Event{Location: "Room 1"}},
+		{"feed location kept", Detail{Location: "Room 1"}, ics.Event{Location: "Hall"}, ics.Event{Location: "Hall"}},
+		{"description appended", Detail{Description: "agenda"}, ics.Event{Description: "join link"},
+			ics.Event{Description: "join link\n\nagenda"}},
+		{"description only user", Detail{Description: "agenda"}, ics.Event{Description: "\n"},
+			ics.Event{Description: "agenda"}},
+		{"no user description keeps feed", Detail{Summary: "x"}, ics.Event{Summary: "Real", Description: "join link"},
+			ics.Event{Summary: "Real", Description: "join link"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.detail.Apply(tt.ev))
+		})
+	}
+}
+
+func TestDetail_OverApply(t *testing.T) {
+	series := Detail{UID: "u", Summary: "S", Description: "series notes", Location: "Room S"}
+	occ := Detail{UID: "u", Key: "2026-12-18", Summary: "O", Description: "occurrence notes"}
+
+	merged := occ.Over(series)
+	assert.Equal(t, Detail{UID: "u", Key: "2026-12-18", Summary: "O", Description: "occurrence notes", Location: "Room S"}, merged)
+
+	got := merged.Apply(ics.Event{UID: "u", Summary: "Busy", Description: "feed text"})
+	assert.Equal(t, "O", got.Summary)
+	assert.Equal(t, "feed text\n\noccurrence notes", got.Description)
+	assert.Equal(t, "Room S", got.Location)
+
+	t.Run("empty occurrence takes the series", func(t *testing.T) {
+		assert.Equal(t, Detail{UID: "u", Key: "k", Summary: "S", Description: "series notes", Location: "Room S"},
+			Detail{UID: "u", Key: "k"}.Over(series))
+	})
+}
+
+func TestDetail_Validate(t *testing.T) {
+	tests := []struct {
+		name    string
+		detail  Detail
+		wantErr error
+		field   string
+	}{
+		{"title only", Detail{Summary: "Lunch"}, nil, ""},
+		{"description only, multiline", Detail{Description: "a\nb"}, nil, ""},
+		{"title at limit in multibyte runes", Detail{Summary: strings.Repeat("ж", maxSummary)}, nil, ""},
+		{"surrounding spaces trimmed", Detail{Summary: " " + strings.Repeat("a", maxSummary) + "\n"}, nil, ""},
+		{"all empty", Detail{}, errDetailEmpty, ""},
+		{"whitespace only", Detail{Summary: "  ", Description: "\n\t", Location: " "}, errDetailEmpty, ""},
+		{"title over limit in multibyte runes", Detail{Summary: strings.Repeat("ж", maxSummary+1)}, errDetailLong, "title"},
+		{"location over limit", Detail{Location: strings.Repeat("ж", maxLocation+1)}, errDetailLong, "location"},
+		{"description over limit", Detail{Description: strings.Repeat("ж", maxDescription+1)}, errDetailLong, "description"},
+		{"newline in title", Detail{Summary: "a\nb"}, errDetailNewline, "title"},
+		{"carriage return in location", Detail{Location: "a\rb"}, errDetailNewline, "location"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.detail.Validate()
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Contains(t, err.Error(), tt.field)
+		})
+	}
+}
+
+func TestDetail_Empty(t *testing.T) {
+	assert.True(t, Detail{UID: "u", Key: "k"}.Empty(), "UID and key are not fields")
+	assert.True(t, Detail{Summary: " ", Description: "\n", Location: "\t"}.Empty())
+	assert.False(t, Detail{Location: "Room 1"}.Empty())
 }
 
 func TestSet_Fingerprint(t *testing.T) {
@@ -178,6 +278,47 @@ func TestSet_Fingerprint(t *testing.T) {
 		} {
 			assert.NotEqual(t, base, s.Fingerprint(), name)
 		}
+	})
+
+	t.Run("details", func(t *testing.T) {
+		d1 := Detail{UID: "u1", Summary: "Lunch", Description: "notes", Location: "Room 1"}
+		d2 := Detail{UID: "u2", Key: "2026-12-18", Summary: "Review"}
+		withDetails := Set{Rules: []Rule{free, long}, Hides: hides, Details: []Detail{d1, d2}}.Fingerprint()
+		assert.NotEqual(t, base, withDetails)
+		assert.Equal(t, base, Set{Rules: []Rule{free, long}, Hides: hides, Details: []Detail{}}.Fingerprint(),
+			"no details keeps the old fingerprint")
+		assert.Equal(t, withDetails,
+			Set{Rules: []Rule{long, free}, Hides: hides, Details: []Detail{d2, d1}}.Fingerprint(), "order")
+		assert.NotEmpty(t, Set{Details: []Detail{d1}}.Fingerprint(), "details alone")
+
+		for name, change := range map[string]func(*Detail){
+			"uid":         func(d *Detail) { d.UID = "u9" },
+			"key":         func(d *Detail) { d.Key = "2026-12-19" },
+			"summary":     func(d *Detail) { d.Summary = "Dinner" },
+			"description": func(d *Detail) { d.Description = "other" },
+			"location":    func(d *Detail) { d.Location = "Room 2" },
+		} {
+			c := d1
+			change(&c)
+			s := Set{Rules: []Rule{free, long}, Hides: hides, Details: []Detail{c, d2}}
+			assert.NotEqual(t, withDetails, s.Fingerprint(), name)
+		}
+	})
+
+	t.Run("rules and hides keep the stored fingerprint", func(t *testing.T) {
+		// the value main computed before details existed: a change re-imports every mapping
+		s := Set{
+			Rules: []Rule{{ID: "r1", Enabled: true, Match: MatchAll,
+				Conditions: []Condition{{Field: FieldTitle, Op: OpContains, Value: "lunch"}}}},
+			Hides: []Hide{{UID: "u1"}, {UID: "u2", Key: "2026-12-18"}},
+		}
+		assert.Equal(t, "35b2e5d2abe8c51137a4842c8983e3c279801427a69939ec2e423a7af6e946cc", s.Fingerprint())
+	})
+
+	t.Run("detail fields are not ambiguous", func(t *testing.T) {
+		a := Set{Details: []Detail{{UID: "u", Summary: "a b"}}}.Fingerprint()
+		b := Set{Details: []Detail{{UID: "u", Summary: "a", Description: "b"}}}.Fingerprint()
+		assert.NotEqual(t, a, b)
 	})
 
 	t.Run("hide fields are not ambiguous", func(t *testing.T) {

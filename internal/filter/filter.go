@@ -1,5 +1,6 @@
 // Package filter decides which feed events a mapping hides, by rules and by
-// the user's manual hides.
+// the user's manual hides, and merges the user's event details into feed
+// events.
 package filter
 
 import (
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/samber/lo"
 
@@ -68,6 +70,17 @@ var (
 	errField = errors.New("unknown field")
 	errOp    = errors.New("unknown operator")
 	errValue = errors.New("bad value")
+
+	errDetailEmpty   = errors.New("no title, location or description")
+	errDetailLong    = errors.New("too long")
+	errDetailNewline = errors.New("has a line break")
+)
+
+// Limits of the detail fields, in runes.
+const (
+	maxSummary     = 1024
+	maxLocation    = 1024
+	maxDescription = 8192
 )
 
 // Condition tests one property of an event. Length values are minutes,
@@ -97,10 +110,105 @@ type Hide struct {
 	Key string
 }
 
-// Set is the filters of one mapping.
+// Detail is the user's title, location and description for a feed event.
+// Key works as in Hide: empty for the whole series or single event,
+// otherwise the original start of one occurrence.
+type Detail struct {
+	UID         string
+	Key         string
+	Summary     string
+	Description string
+	Location    string
+}
+
+// Set is what a mapping changes about its feed: the filters and the
+// event details.
 type Set struct {
-	Rules []Rule
-	Hides []Hide
+	Rules   []Rule
+	Hides   []Hide
+	Details []Detail
+}
+
+// Over returns the occurrence detail d merged over the series detail:
+// each non-empty field of d wins. UID and Key stay those of d.
+func (d Detail) Over(series Detail) Detail {
+	pick := func(occ, ser string) string {
+		if occ != "" {
+			return occ
+		}
+		return ser
+	}
+	d.Summary = pick(d.Summary, series.Summary)
+	d.Description = pick(d.Description, series.Description)
+	d.Location = pick(d.Location, series.Location)
+	return d
+}
+
+// Apply returns ev with the detail filled in. The feed wins where it has
+// real data: the title is replaced only when the feed title is generic,
+// the location only fills an empty one, and the description is appended
+// below the feed description. Apply must run once on the raw feed event:
+// a second call would see the user title as real and append twice.
+func (d Detail) Apply(ev ics.Event) ics.Event {
+	if d.Summary != "" && genericTitle(ev.Summary) {
+		ev.Summary = d.Summary
+	}
+	if d.Location != "" && strings.TrimSpace(ev.Location) == "" {
+		ev.Location = d.Location
+	}
+	if d.Description == "" {
+		return ev
+	}
+	if strings.TrimSpace(ev.Description) == "" {
+		ev.Description = d.Description
+		return ev
+	}
+	ev.Description += "\n\n" + d.Description
+	return ev
+}
+
+// genericTitle reports whether a feed title carries no meaning, like the
+// free/busy words Outlook publishes in a busy-only calendar.
+func genericTitle(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "busy", "tentative", "free", "out of office", "working elsewhere":
+		return true
+	default:
+		return false
+	}
+}
+
+// Empty reports that every field of d is blank.
+func (d Detail) Empty() bool {
+	return strings.TrimSpace(d.Summary) == "" && strings.TrimSpace(d.Description) == "" &&
+		strings.TrimSpace(d.Location) == ""
+}
+
+// Validate checks the trimmed fields: at least one is set, none is over
+// its limit, and the title and the location are single lines.
+func (d Detail) Validate() error {
+	if d.Empty() {
+		return errDetailEmpty
+	}
+	summary, desc, loc := strings.TrimSpace(d.Summary), strings.TrimSpace(d.Description), strings.TrimSpace(d.Location)
+	fields := []struct {
+		name, value string
+		limit       int
+		line        bool
+	}{
+		{"title", summary, maxSummary, true},
+		{"location", loc, maxLocation, true},
+		{"description", desc, maxDescription, false},
+	}
+	for _, f := range fields {
+		if n := utf8.RuneCountInString(f.value); n > f.limit {
+			return fmt.Errorf("%s: %w: %d characters, at most %d", f.name, errDetailLong, n, f.limit)
+		}
+		if f.line && strings.ContainsAny(f.value, "\r\n") {
+			return fmt.Errorf("%s: %w", f.name, errDetailNewline)
+		}
+	}
+	return nil
 }
 
 // Matches reports whether ev meets the rule's conditions. It ignores
@@ -156,6 +264,11 @@ func (s Set) Validate() error {
 	for _, r := range s.Rules {
 		if err := r.Validate(); err != nil {
 			return fmt.Errorf("rule %s: %w", r.ID, err)
+		}
+	}
+	for _, d := range s.Details {
+		if err := d.Validate(); err != nil {
+			return fmt.Errorf("detail %q %q: %w", d.UID, d.Key, err)
 		}
 	}
 	return nil
@@ -217,11 +330,12 @@ func (c Condition) validate() error {
 	}
 }
 
-// Fingerprint returns the hex sha256 of what the set hides, independent of
-// order, or "" for no enabled rules and no hides. Names, IDs and disabled
-// rules are left out: changing them does not change what is hidden.
+// Fingerprint returns the hex sha256 of what the set hides and fills in,
+// independent of order, or "" for no enabled rules, no hides and no
+// details. Names, IDs and disabled rules are left out: changing them does
+// not change the imported events.
 func (s Set) Fingerprint() string {
-	lines := make([]string, 0, len(s.Rules)+len(s.Hides))
+	lines := make([]string, 0, len(s.Rules)+len(s.Hides)+len(s.Details))
 	for _, r := range s.Rules {
 		if !r.Enabled {
 			continue
@@ -236,6 +350,10 @@ func (s Set) Fingerprint() string {
 	}
 	for _, h := range s.Hides {
 		lines = append(lines, "hide "+strconv.Quote(h.UID)+" "+strconv.Quote(h.Key))
+	}
+	for _, d := range s.Details {
+		lines = append(lines, strings.Join([]string{"detail", strconv.Quote(d.UID), strconv.Quote(d.Key),
+			strconv.Quote(d.Summary), strconv.Quote(d.Description), strconv.Quote(d.Location)}, " "))
 	}
 	if len(lines) == 0 {
 		return ""
