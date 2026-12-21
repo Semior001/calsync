@@ -67,7 +67,8 @@ valid.
 ## Deploy with docker compose
 
 The image is `ghcr.io/semior001/calsync`. Tags: `main` and `sha-<commit>`
-for every push to `main`, `vX.Y.Z` and `latest` for release tags. A weekly
+for every push to `main`, `vX.Y.Z` and `latest` for release tags. A release
+tag on the head of `main` also moves `main`. A weekly
 `cleanup` workflow keeps the 10 newest `sha-*` images and deletes untagged
 ones. To pin a version, use `vX.Y.Z`.
 
@@ -192,8 +193,8 @@ To add details to an event:
 ## Automatic deploy
 
 The `deploy` job of the `images` workflow calls an updater webhook after
-every push to `main`. It runs only in the upstream repository. To deploy
-a fork the same way:
+every push to `main` and after a release tag on the head of `main`. It
+runs only in the upstream repository. To deploy a fork the same way:
 
 - Change the webhook URL in the job and its `github.repository` check.
 - Put the updater key in the GitHub repository secret `UPDATER_TOKEN`.
@@ -211,6 +212,16 @@ a fork the same way:
 
 The ghcr package must be readable by the host: make it public, or log the
 host into `ghcr.io` with a token that has `read:packages`.
+
+## Releases
+
+Push an annotated tag `vX.Y.Z` whose message holds the release notes:
+`git tag -a v1.2.3 -F notes.md && git push origin v1.2.3`. The `images`
+workflow publishes the image, then creates the GitHub release with the
+tag message as its notes. A lightweight tag fails the release job.
+
+The page footer shows the version: `vX.Y.Z` for a release, and
+`vX.Y.Z-N-g<commit>` for a `main` build N commits after it.
 
 ## Run locally
 
