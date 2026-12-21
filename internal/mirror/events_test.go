@@ -1,6 +1,8 @@
 package mirror
 
 import (
+	"database/sql"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -280,37 +282,42 @@ func TestSyncer_Week(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrent weeks do not write the cached feed", func(t *testing.T) {
-		e := newEnv(t)
-		// the parser appends EXDATEs one by one, so the slice has spare
-		// capacity for the cancelled override's EXDATE
-		e.feed.set(vcal(vevent("UID:series@test", "DTSTART;TZID=Europe/Berlin:20261207T100000",
-			"DTEND;TZID=Europe/Berlin:20261207T110000", "RRULE:FREQ=DAILY;COUNT=30", "SUMMARY:Series",
-			"EXDATE:20261207T090000Z", "EXDATE:20261208T090000Z", "EXDATE:20261209T090000Z"),
-			vevent("UID:series@test", "RECURRENCE-ID;TZID=Europe/Berlin:20261215T100000", "STATUS:CANCELLED",
-				"DTSTART;TZID=Europe/Berlin:20261215T100000", "DTEND;TZID=Europe/Berlin:20261215T110000")), "")
-		_, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
-		require.NoError(t, err)
+	for _, stored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("concurrent weeks do not write the cached feed, stored %t", stored), func(t *testing.T) {
+			e := newEnv(t)
+			// the parser appends EXDATEs one by one, so the slice has spare
+			// capacity for the cancelled override's EXDATE
+			e.feed.set(vcal(vevent("UID:series@test", "DTSTART;TZID=Europe/Berlin:20261207T100000",
+				"DTEND;TZID=Europe/Berlin:20261207T110000", "RRULE:FREQ=DAILY;COUNT=30", "SUMMARY:Series",
+				"EXDATE:20261207T090000Z", "EXDATE:20261208T090000Z", "EXDATE:20261209T090000Z"),
+				vevent("UID:series@test", "RECURRENCE-ID;TZID=Europe/Berlin:20261215T100000", "STATUS:CANCELLED",
+					"DTSTART;TZID=Europe/Berlin:20261215T100000", "DTEND;TZID=Europe/Berlin:20261215T110000")), "")
+			if stored {
+				e.sync(t)
+			}
+			_, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
+			require.NoError(t, err)
 
-		type result struct {
-			w   Week
-			err error
-		}
-		results := make(chan result, 8)
-		var wg sync.WaitGroup
-		for range cap(results) {
-			wg.Go(func() {
-				w, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
-				results <- result{w: w, err: err}
-			})
-		}
-		wg.Wait() // -race reports a write to the cached EXDATEs
-		close(results)
-		for r := range results {
-			require.NoError(t, r.err)
-			assert.Len(t, r.w.Occurrences, 6, "the cancelled one is excluded")
-		}
-	})
+			type result struct {
+				w   Week
+				err error
+			}
+			results := make(chan result, 8)
+			var wg sync.WaitGroup
+			for range cap(results) {
+				wg.Go(func() {
+					w, err := e.syncer.Week(t.Context(), e.m.ID, day(14))
+					results <- result{w: w, err: err}
+				})
+			}
+			wg.Wait() // -race reports a write to the cached EXDATEs
+			close(results)
+			for r := range results {
+				require.NoError(t, r.err)
+				assert.Len(t, r.w.Occurrences, 6, "the cancelled one is excluded")
+			}
+		})
+	}
 
 	t.Run("fetch error is returned without the url", func(t *testing.T) {
 		e := newEnv(t)
@@ -365,10 +372,189 @@ func TestSyncer_Feed_Cache(t *testing.T) {
 		e.feed.set(vcal(single("a@test")), "")
 		e.syncer.feeds["gone"] = cachedFeed{expires: time.Now().Add(-time.Second)}
 		e.syncer.feeds["live"] = cachedFeed{expires: time.Now().Add(time.Minute)}
+		e.syncer.feeds["stored"] = cachedFeed{hash: "h"}
 
 		_, err := e.syncer.feed(t.Context(), e.m.ID)
 		require.NoError(t, err)
-		assert.ElementsMatch(t, []string{e.m.ID, "live"}, lo.Keys(e.syncer.feeds))
+		assert.ElementsMatch(t, []string{e.m.ID, "live", "stored"}, lo.Keys(e.syncer.feeds))
+	})
+
+	t.Run("stored body: no live fetch and no google call", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		e.sync(t)
+		requests, calls := e.feed.requestCount(), len(e.cal.Calls())
+
+		f, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Europe/Berlin", f.loc.String())
+		require.Len(t, f.masters, 1)
+		assert.Zero(t, f.expires, "kept until the hash or zone changes")
+		assert.Equal(t, requests, e.feed.requestCount(), "no live fetch")
+		assert.Len(t, e.cal.Calls(), calls, "no google call")
+	})
+
+	t.Run("after a restart the stored body is read, not fetched", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		m := e.sync(t)
+		e.feed.fail(http.StatusInternalServerError)
+		requests, calls := e.feed.requestCount(), len(e.cal.Calls())
+
+		restarted := NewSyncer(e.syncer.Config)
+		f, err := restarted.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		require.Len(t, f.masters, 1)
+		assert.Equal(t, m.ContentHash, f.hash)
+		assert.Equal(t, "Europe/Berlin", f.loc.String())
+		assert.Equal(t, requests, e.feed.requestCount(), "no live fetch")
+		assert.Len(t, e.cal.Calls(), calls, "no google call")
+	})
+
+	t.Run("delete removes the stored body", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		_, err := e.store.FeedBodyHash(t.Context(), e.m.ID)
+		require.NoError(t, err)
+
+		require.NoError(t, e.syncer.Delete(t.Context(), e.m.ID))
+		_, err = e.store.FeedBodyHash(t.Context(), e.m.ID)
+		assert.ErrorIs(t, err, sql.ErrNoRows)
+	})
+
+	t.Run("same hash and zone reuse the entry", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		m := e.sync(t)
+		_, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		// another body under the same hash shows whether it was read again
+		require.NoError(t, e.store.SaveFeedBody(t.Context(), e.m.ID, m.ContentHash,
+			[]byte(vcal(single("a@test"), single("b@test")))))
+
+		f, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		assert.Len(t, f.masters, 1, "cached")
+	})
+
+	t.Run("new stored hash re-parses", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		_, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		m := e.sync(t)
+		f, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		assert.Len(t, f.masters, 2)
+		assert.Equal(t, m.ContentHash, f.hash)
+	})
+
+	t.Run("changed zone with the same hash re-parses", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		f, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		require.Equal(t, "Europe/Berlin", f.loc.String())
+
+		e.execDB(t, `UPDATE mappings SET calendar_tz = 'Asia/Tokyo'`)
+		f, err = e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Asia/Tokyo", f.loc.String())
+		assert.Equal(t, "Asia/Tokyo", f.tz)
+	})
+
+	t.Run("no stored body falls back to the live fetch", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+
+		f, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		require.Len(t, f.masters, 1)
+		assert.Equal(t, 1, e.feed.requestCount())
+		assert.NotZero(t, f.expires, "kept for the ttl")
+		assert.Empty(t, f.hash)
+
+		// a sync within the ttl stores a body, which wins over the live entry
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		m := e.sync(t)
+		requests := e.feed.requestCount()
+		f, err = e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		assert.Len(t, f.masters, 2)
+		assert.Equal(t, m.ContentHash, f.hash)
+		assert.Equal(t, requests, e.feed.requestCount(), "no live fetch")
+	})
+
+	t.Run("empty zone calls google once per miss, not on a hit", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		e.execDB(t, `UPDATE mappings SET calendar_tz = ''`)
+		zoneCalls := func() int { return lo.Count(e.cal.Calls(), "GET /calendar/v3/calendars/"+calID) }
+		before := zoneCalls()
+
+		for range 2 {
+			f, err := e.syncer.feed(t.Context(), e.m.ID)
+			require.NoError(t, err)
+			assert.Equal(t, "Europe/Berlin", f.loc.String())
+		}
+		assert.Equal(t, before+1, zoneCalls())
+
+		// another miss asks again: the zone is not cached on its own
+		require.NoError(t, e.store.SaveFeedBody(t.Context(), e.m.ID, "other",
+			[]byte(vcal(single("a@test"), single("b@test")))))
+		_, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		assert.Equal(t, before+2, zoneCalls())
+	})
+
+	t.Run("invalid stored zone is an error with no google call", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		e.execDB(t, `UPDATE mappings SET calendar_tz = 'Nowhere/Land'`)
+		calls := len(e.cal.Calls())
+
+		_, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.ErrorContains(t, err, `calendar location: load calendar time zone "Nowhere/Land"`)
+		assert.Len(t, e.cal.Calls(), calls, "no google call")
+		assert.NotContains(t, e.syncer.feeds, e.m.ID)
+	})
+
+	t.Run("failed body hash read is an error", func(t *testing.T) {
+		e := newEnv(t)
+		e.execDB(t, `DROP TABLE feed_bodies`)
+
+		_, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.ErrorContains(t, err, "load feed body hash: ")
+	})
+
+	t.Run("stored body that does not parse is an error", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		m := e.sync(t)
+		require.NoError(t, e.store.SaveFeedBody(t.Context(), e.m.ID, m.ContentHash,
+			[]byte("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x@test\r\nDTSTART:bogus\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")))
+
+		_, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.ErrorContains(t, err, "parse stored feed: ")
+		assert.NotContains(t, e.syncer.feeds, e.m.ID)
+	})
+
+	t.Run("corrupt stored body is an error", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.sync(t)
+		e.execDB(t, `UPDATE feed_bodies SET body = x'00'`)
+
+		_, err := e.syncer.feed(t.Context(), e.m.ID)
+		require.ErrorContains(t, err, "load feed body: ")
+		assert.NotContains(t, e.syncer.feeds, e.m.ID)
 	})
 
 	t.Run("delete drops the entry", func(t *testing.T) {
@@ -403,6 +589,23 @@ func TestSyncer_Preview(t *testing.T) {
 		{name: "hidden by another filter still counts",
 			rule: filter.Rule{Match: filter.MatchAll, Conditions: []filter.Condition{title("c@")}}, want: []string{"c@test"}},
 	}
+	t.Run("stored body: no live fetch and no google call", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test"), single("b@test")), "")
+		e.sync(t)
+		e.feed.fail(http.StatusInternalServerError)
+		requests, calls := e.feed.requestCount(), len(e.cal.Calls())
+
+		p, err := e.syncer.Preview(t.Context(), e.m.ID,
+			filter.Rule{Match: filter.MatchAll, Conditions: []filter.Condition{title("b@")}}, from, to)
+		require.NoError(t, err)
+		assert.Equal(t, 2, p.Total)
+		require.Len(t, p.Matches, 1)
+		assert.Equal(t, "b@test", p.Matches[0].Event.Summary)
+		assert.Equal(t, requests, e.feed.requestCount(), "no live fetch")
+		assert.Len(t, e.cal.Calls(), calls, "no google call")
+	})
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := newEnv(t)

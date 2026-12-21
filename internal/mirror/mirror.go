@@ -71,7 +71,7 @@ type Syncer struct {
 	pending   map[string]triggerState // mapping IDs with a triggered sync queued or running
 
 	// feeds caches the parsed feed of each mapping for the week view; the
-	// mutex guards the map only, never a fetch
+	// mutex guards the map only, never a fetch, store read or parse
 	feedsMu sync.Mutex
 	feeds   map[string]cachedFeed
 }

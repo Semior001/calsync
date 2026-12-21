@@ -3,6 +3,8 @@ package mirror
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/Semior001/calsync/internal/filter"
 	"github.com/Semior001/calsync/internal/gcal"
 	"github.com/Semior001/calsync/internal/ics"
+	"github.com/Semior001/calsync/internal/store"
 )
 
 // feedTTL is how long the week view reuses a fetched feed.
@@ -60,9 +63,12 @@ type Preview struct {
 // calendar. Nothing writes to its events: filterEvents clips the slices it
 // appends to.
 type cachedFeed struct {
+	// hash and tz identify an entry parsed from the stored body: the hash
+	// of the body and the stored calendar zone, '' when none
+	hash, tz           string
 	masters, overrides []ics.Event
 	loc                *time.Location
-	expires            time.Time
+	expires            time.Time // of an entry fetched live, zero for a stored body
 }
 
 // WeekStart returns midnight of the Monday of the week of the date of t,
@@ -72,32 +78,64 @@ func WeekStart(t time.Time) time.Time {
 	return d.AddDate(0, 0, -((int(d.Weekday()) + 6) % 7))
 }
 
-// feed returns the split feed of mapping id and its calendar time zone,
-// fetched without validators and cached for feedTTL. It never takes s.mu,
-// so the week view does not wait behind a sync.
+// feed returns the split feed of mapping id and its calendar time zone.
+// It parses the body the last sync stored and keeps it until the stored
+// hash or zone changes; a mapping with no stored body yet is fetched
+// live without validators and kept for feedTTL. It never takes s.mu, so
+// the week view does not wait behind a sync.
 func (s *Syncer) feed(ctx context.Context, id string) (cachedFeed, error) {
+	m, err := s.Store.Mapping(ctx, id)
+	if err != nil {
+		return cachedFeed{}, fmt.Errorf("load mapping: %w", err)
+	}
+	hash, err := s.Store.FeedBodyHash(ctx, id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return s.liveFeed(ctx, m)
+	case err != nil:
+		return cachedFeed{}, fmt.Errorf("load feed body hash: %w", err)
+	}
+
 	s.feedsMu.Lock()
 	f, ok := s.feeds[id]
+	s.feedsMu.Unlock()
+	if ok && f.hash == hash && f.tz == m.CalendarTZ {
+		return f, nil
+	}
+
+	// a sync may replace the body after the hash read, so the entry takes
+	// the hash read with the body
+	hash, body, err := s.Store.FeedBody(ctx, id)
+	if err != nil {
+		return cachedFeed{}, fmt.Errorf("load feed body: %w", err)
+	}
+	loc, err := s.location(ctx, m)
+	if err != nil {
+		return cachedFeed{}, fmt.Errorf("calendar location: %w", err)
+	}
+	evs, err := ics.Parse(bytes.NewReader(body))
+	if err != nil {
+		return cachedFeed{}, fmt.Errorf("parse stored feed: %w", err)
+	}
+	f = cachedFeed{hash: hash, tz: m.CalendarTZ, loc: loc}
+	f.masters, f.overrides = splitEvents(ctx, id, evs)
+	s.cacheFeed(id, f)
+	return f, nil
+}
+
+// liveFeed returns the feed of mapping m fetched without validators,
+// cached for feedTTL, for a mapping sync has not stored a body for.
+func (s *Syncer) liveFeed(ctx context.Context, m store.Mapping) (cachedFeed, error) {
+	s.feedsMu.Lock()
+	f, ok := s.feeds[m.ID]
 	s.feedsMu.Unlock()
 	if ok && time.Now().Before(f.expires) {
 		return f, nil
 	}
 
-	m, err := s.Store.Mapping(ctx, id)
+	loc, err := s.location(ctx, m)
 	if err != nil {
-		return cachedFeed{}, fmt.Errorf("load mapping: %w", err)
-	}
-	gc, err := s.Calendar(ctx, m.UserEmail)
-	if err != nil {
-		return cachedFeed{}, fmt.Errorf("calendar client: %w", err)
-	}
-	tz, err := gc.TimeZone(ctx, m.CalendarID)
-	if err != nil {
-		return cachedFeed{}, fmt.Errorf("calendar time zone: %w", err)
-	}
-	loc, err := time.LoadLocation(tz)
-	if err != nil {
-		return cachedFeed{}, fmt.Errorf("load calendar time zone %q: %w", tz, err)
+		return cachedFeed{}, fmt.Errorf("calendar location: %w", err)
 	}
 	feed, err := s.Fetcher.Fetch(ctx, m.ICSURL, "", "")
 	if err != nil {
@@ -108,21 +146,44 @@ func (s *Syncer) feed(ctx context.Context, id string) (cachedFeed, error) {
 		return cachedFeed{}, fmt.Errorf("parse feed: %w", err)
 	}
 
-	now := time.Now()
-	f = cachedFeed{loc: loc, expires: now.Add(feedTTL)}
-	f.masters, f.overrides = splitEvents(ctx, id, evs)
+	f = cachedFeed{loc: loc, expires: time.Now().Add(feedTTL)}
+	f.masters, f.overrides = splitEvents(ctx, m.ID, evs)
+	s.cacheFeed(m.ID, f)
+	return f, nil
+}
 
+// location returns the calendar zone of mapping m: the one the last
+// successful sync stored, or Google's before one.
+func (s *Syncer) location(ctx context.Context, m store.Mapping) (*time.Location, error) {
+	tz := m.CalendarTZ
+	if tz == "" {
+		gc, err := s.Calendar(ctx, m.UserEmail)
+		if err != nil {
+			return nil, fmt.Errorf("calendar client: %w", err)
+		}
+		if tz, err = gc.TimeZone(ctx, m.CalendarID); err != nil {
+			return nil, fmt.Errorf("calendar time zone: %w", err)
+		}
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, fmt.Errorf("load calendar time zone %q: %w", tz, err)
+	}
+	return loc, nil
+}
+
+// cacheFeed keeps f as the feed of mapping id and drops expired live
+// entries, so one added for a deleted mapping does not stay.
+func (s *Syncer) cacheFeed(id string, f cachedFeed) {
+	now := time.Now()
 	s.feedsMu.Lock()
 	defer s.feedsMu.Unlock()
-	// expired entries go here, so one added for a deleted mapping does not
-	// stay
 	for k, c := range s.feeds {
-		if !now.Before(c.expires) {
+		if !c.expires.IsZero() && !now.Before(c.expires) {
 			delete(s.feeds, k)
 		}
 	}
 	s.feeds[id] = f
-	return f, nil
 }
 
 // Week returns the occurrences of mapping id in the seven days from the
