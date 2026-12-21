@@ -1,8 +1,9 @@
 # calsync privacy policy
 
 calsync is a self-hosted service. Its operator runs it for a small, fixed
-list of Google accounts. This policy covers the instance at
-`calsync.semior.dev`.
+list of Google accounts. This policy covers every calsync instance that
+links to it. The operator is the person who runs the instance and gave
+your account access.
 
 ## What calsync stores
 
@@ -64,8 +65,8 @@ and error messages.
   [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
   The stored refresh token then stops working.
 - To have your account record and refresh token deleted from the database,
-  email the operator.
+  contact the operator.
 
 ## Contact
 
-yduskaliyev@semior.dev
+Contact the operator of your instance.

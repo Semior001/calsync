@@ -1,8 +1,9 @@
 # calsync terms of service
 
 calsync is a self-hosted service. Its operator runs it for a small, fixed
-list of Google accounts. These terms cover the instance at
-`calsync.semior.dev`.
+list of Google accounts. These terms cover every calsync instance that
+links to them. The operator is the person who runs the instance and gave
+your account access.
 
 ## Access
 
@@ -34,4 +35,4 @@ These terms can change. The current version is the one in this file.
 
 ## Contact
 
-yduskaliyev@semior.dev
+Contact the operator of your instance.
