@@ -189,14 +189,15 @@ To add details to an event:
 - The week view marks events with details ("Your details" in the legend),
   also when the feed's values win over every field.
 
-## Updater entry
+## Automatic deploy
 
-The `images` workflow builds every push to `main` and then calls
-`https://upd.semior.dev/update/calsync/<UPDATER_TOKEN>?async=1`. Two things
-make this work:
+The `deploy` job of the `images` workflow calls an updater webhook after
+every push to `main`. It runs only in the upstream repository. To deploy
+a fork the same way:
 
-- The GitHub repository secret `UPDATER_TOKEN` holds the updater key.
-- The updater on the host has a `calsync` task that pulls the image and
+- Change the webhook URL in the job and its `github.repository` check.
+- Put the updater key in the GitHub repository secret `UPDATER_TOKEN`.
+- Give the updater on the host a `calsync` task that pulls the image and
   recreates the container, for example:
 
   ```yaml

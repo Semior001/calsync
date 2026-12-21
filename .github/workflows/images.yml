@@ -80,7 +80,8 @@ jobs:
   # after 30s, so the job only checks that the update was accepted
   deploy:
     needs: bake
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # the updater is the upstream maintainer's host; forks have no token for it
+    if: github.repository == 'Semior001/calsync' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: curl updater
