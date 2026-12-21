@@ -1648,6 +1648,12 @@ func (e *env) addRule(t *testing.T, conds ...filter.Condition) filter.Rule {
 	return r
 }
 
+// detail stores detail d of the env's mapping.
+func (e *env) detail(t *testing.T, d filter.Detail) {
+	t.Helper()
+	require.NoError(t, e.store.SaveDetail(t.Context(), e.m.ID, d))
+}
+
 // importCalls counts the import requests so far.
 func (e *env) importCalls() int {
 	return lo.Count(e.cal.Calls(), "POST /calendar/v3/calendars/"+calID+"/events/import")
@@ -1821,7 +1827,8 @@ func TestSyncer_SyncMapping_Filters(t *testing.T) {
 	})
 
 	t.Run("store errors on loading the filters", func(t *testing.T) {
-		for table, want := range map[string]string{"filter_rules": "load rules: ", "event_hides": "load hides: "} {
+		for table, want := range map[string]string{"filter_rules": "load filters: rules: ",
+			"event_hides": "load filters: hides: ", "event_details": "load filters: details: "} {
 			t.Run(table, func(t *testing.T) {
 				e := newEnv(t)
 				e.feed.set(vcal(single("a@test")), "")
@@ -2025,5 +2032,147 @@ func TestSyncer_Trigger_Rerun(t *testing.T) {
 		}
 		assert.False(t, e.syncer.Pending(e.m.ID), "the entry is dropped")
 		assert.Equal(t, before+1, e.feed.requestCount(), "no rerun after cancel")
+	})
+}
+
+func TestSyncer_SyncMapping_Details(t *testing.T) {
+	busy := vevent("UID:busy@test", "DTSTART:20261216T090000Z", "DTEND:20261216T100000Z", "SUMMARY:Busy")
+	busySeries := vevent("UID:series@test", "DTSTART;TZID=Europe/Berlin:20261207T100000",
+		"DTEND;TZID=Europe/Berlin:20261207T110000", "RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Busy")
+	const occKey = "2026-12-21T09:00:00Z"
+
+	t.Run("busy event imported with the user's details", func(t *testing.T) {
+		e := newEnv(t)
+		e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch", Location: "Canteen", Description: "with Bob"})
+		e.feed.set(vcal(busy, single("a@test")), "")
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+		assert.NotEmpty(t, m.FiltersHash)
+
+		copies := e.copies("busy@test")
+		require.Len(t, copies, 1)
+		assert.Equal(t, "Lunch", copies[0].Summary)
+		assert.Equal(t, "Canteen", copies[0].Location)
+		assert.Equal(t, "with Bob", copies[0].Description)
+		assert.Equal(t, "a@test", e.copies("a@test")[0].Summary)
+	})
+
+	t.Run("detail saved re-imports an unchanged feed", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busy), `"v1"`)
+		first := e.sync(t)
+		require.Equal(t, "Busy", e.copies("busy@test")[0].Summary)
+
+		e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch"})
+		m := e.sync(t)
+		assert.Zero(t, e.feed.notModifiedCount(), "fetched without validators")
+		assert.NotEqual(t, first.FiltersHash, m.FiltersHash)
+		assert.Equal(t, "Lunch", e.copies("busy@test")[0].Summary)
+	})
+
+	t.Run("occurrence detail adds an exception, removing it resets the series", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busySeries), "")
+		e.sync(t)
+		copies := e.copies("series@test")
+		require.Len(t, copies, 1)
+		masterID := copies[0].Id
+
+		e.detail(t, filter.Detail{UID: "series@test", Key: occKey, Summary: "Retro"})
+		e.sync(t)
+		copies = e.copies("series@test")
+		require.Len(t, copies, 2)
+		assert.Equal(t, masterID, copies[0].Id, "master kept, no reset")
+		assert.Equal(t, "Busy", copies[0].Summary)
+		assert.Equal(t, "Retro", copies[1].Summary)
+		assert.Equal(t, &calendar.EventDateTime{DateTime: occKey, TimeZone: "Europe/Berlin"}, copies[1].OriginalStartTime)
+		assert.Equal(t, masterID, copies[1].RecurringEventId)
+
+		require.NoError(t, e.store.DeleteDetail(t.Context(), e.m.ID, filter.Detail{UID: "series@test", Key: occKey}))
+		e.sync(t)
+		copies = e.copies("series@test")
+		require.Len(t, copies, 1)
+		assert.Nil(t, copies[0].OriginalStartTime)
+		assert.Equal(t, "Busy", copies[0].Summary)
+	})
+
+	t.Run("title rule hides an event by the user's title", func(t *testing.T) {
+		e := newEnv(t)
+		e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch"})
+		e.addRule(t, filter.Condition{Field: filter.FieldTitle, Op: filter.OpContains, Value: "lunch"})
+		e.feed.set(vcal(busy, single("a@test")), "")
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+		assert.Empty(t, e.copies("busy@test"))
+		assert.Len(t, e.copies("a@test"), 1)
+	})
+
+	t.Run("occurrence hide wins over an occurrence detail", func(t *testing.T) {
+		e := newEnv(t)
+		e.detail(t, filter.Detail{UID: "series@test", Key: occKey, Summary: "Retro"})
+		e.hide(t, "series@test", occKey)
+		e.feed.set(vcal(busySeries), "")
+		e.sync(t)
+
+		copies := e.copies("series@test")
+		require.Len(t, copies, 1)
+		assert.Equal(t, []string{"RRULE:FREQ=WEEKLY;COUNT=4", "EXDATE:20261221T090000Z"}, copies[0].Recurrence)
+	})
+
+	t.Run("rule hides a synthesized override by the user's title", func(t *testing.T) {
+		e := newEnv(t)
+		e.detail(t, filter.Detail{UID: "series@test", Key: occKey, Summary: "Retro"})
+		e.addRule(t, filter.Condition{Field: filter.FieldTitle, Op: filter.OpContains, Value: "retro"})
+		e.feed.set(vcal(busySeries), "")
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+
+		copies := e.copies("series@test")
+		require.Len(t, copies, 1, "no exception copy")
+		assert.Equal(t, "Busy", copies[0].Summary)
+		assert.Equal(t, []string{"RRULE:FREQ=WEEKLY;COUNT=4", "EXDATE:20261221T090000Z"}, copies[0].Recurrence)
+	})
+
+	t.Run("synthesized override of an all-day series", func(t *testing.T) {
+		e := newEnv(t)
+		e.detail(t, filter.Detail{UID: "trip@test", Key: "2026-12-15", Summary: "Trip"})
+		e.feed.set(vcal(vevent("UID:trip@test", "DTSTART;VALUE=DATE:20261208", "DTEND;VALUE=DATE:20261209",
+			"RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Busy")), "")
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+
+		copies := e.copies("trip@test")
+		require.Len(t, copies, 2)
+		assert.Equal(t, "Trip", copies[1].Summary)
+		assert.Equal(t, &calendar.EventDateTime{Date: "2026-12-15"}, copies[1].OriginalStartTime)
+		assert.Equal(t, copies[0].Id, copies[1].RecurringEventId)
+	})
+
+	t.Run("synthesized override of a floating series", func(t *testing.T) {
+		e := newEnv(t)
+		e.detail(t, filter.Detail{UID: "gym@test", Key: "2026-12-14T09:00:00Z", Summary: "Gym"})
+		e.feed.set(vcal(vevent("UID:gym@test", "DTSTART:20261207T100000", "DTEND:20261207T110000",
+			"RRULE:FREQ=WEEKLY;COUNT=4", "SUMMARY:Busy")), "")
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+
+		copies := e.copies("gym@test")
+		require.Len(t, copies, 2)
+		assert.Equal(t, "Gym", copies[1].Summary)
+		assert.Equal(t, &calendar.EventDateTime{DateTime: "2026-12-14T09:00:00Z", TimeZone: "Europe/Berlin"},
+			copies[1].OriginalStartTime)
+		assert.Equal(t, copies[0].Id, copies[1].RecurringEventId)
+	})
+
+	t.Run("invalid detail errors before any fetch", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(busy), "")
+		e.detail(t, filter.Detail{UID: "busy@test", Summary: "Lunch\nbreak"})
+
+		m := e.sync(t)
+		assert.True(t, strings.HasPrefix(m.LastError, `validate filters: detail "busy@test" "": `), m.LastError)
+		assert.Zero(t, e.feed.requestCount())
+		assert.Empty(t, e.cal.Calls())
+		assert.True(t, m.LastSync.IsZero())
 	})
 }

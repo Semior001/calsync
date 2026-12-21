@@ -275,18 +275,30 @@ func (s *Syncer) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// sync copies the feed of m, less the events its filters hide, into its
-// calendar and returns the state to store.
+// filterSet loads the rules, hides and details of mapping id.
+func (s *Syncer) filterSet(ctx context.Context, id string) (filter.Set, error) {
+	rules, err := s.Store.Rules(ctx, id)
+	if err != nil {
+		return filter.Set{}, fmt.Errorf("rules: %w", err)
+	}
+	hides, err := s.Store.Hides(ctx, id)
+	if err != nil {
+		return filter.Set{}, fmt.Errorf("hides: %w", err)
+	}
+	details, err := s.Store.Details(ctx, id)
+	if err != nil {
+		return filter.Set{}, fmt.Errorf("details: %w", err)
+	}
+	return filter.Set{Rules: rules, Hides: hides, Details: details}, nil
+}
+
+// sync copies the feed of m, with the user's details and less the events
+// its filters hide, into its calendar and returns the state to store.
 func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, error) {
-	rules, err := s.Store.Rules(ctx, m.ID)
+	set, err := s.filterSet(ctx, m.ID)
 	if err != nil {
-		return store.SyncState{}, fmt.Errorf("load rules: %w", err)
+		return store.SyncState{}, fmt.Errorf("load filters: %w", err)
 	}
-	hides, err := s.Store.Hides(ctx, m.ID)
-	if err != nil {
-		return store.SyncState{}, fmt.Errorf("load hides: %w", err)
-	}
-	set := filter.Set{Rules: rules, Hides: hides}
 	if err = set.Validate(); err != nil {
 		return store.SyncState{}, fmt.Errorf("validate filters: %w", err)
 	}
@@ -380,6 +392,11 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 	}
 
 	masters, overrides := splitEvents(ctx, m.ID, events)
+	// details first, so title rules see the user's title
+	masters, overrides, detailErr := withDetails(masters, overrides, set.Details, loc)
+	if detailErr != nil {
+		slog.WarnContext(ctx, "event details skipped", "mapping", m.ID, "error", detailErr)
+	}
 	kept := filterEvents(masters, overrides, set, loc)
 
 	t := target{gc: gc, loc: loc, Target: gcal.Target{CalendarID: m.CalendarID, TimeZone: tz, MappingID: m.ID}}
