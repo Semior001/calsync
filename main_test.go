@@ -56,8 +56,9 @@ func TestRun_ServeFromEnv(t *testing.T) {
 	prevLogger := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
-	// serve runs until the context is done
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	// serve runs until the context is done; the deadline also covers
+	// opening and migrating the store, slow under -race on CI runners
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	var opts options
 	require.NoError(t, run(ctx, []string{"serve"}, &opts, io.Discard, io.Discard))
