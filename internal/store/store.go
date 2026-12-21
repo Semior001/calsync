@@ -2,6 +2,8 @@
 package store
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -10,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"time"
@@ -49,6 +52,7 @@ type Mapping struct {
 	LastError    string    // failure of the last sync, empty after a successful one
 	Note         string    // non-fatal note of the last applied feed, kept while it is unchanged
 	FiltersHash  string    // filter.Set.Fingerprint of the filters the last successful sync applied
+	CalendarTZ   string    // calendar time zone the last successful sync read, '' before one
 	CreatedAt    time.Time
 }
 
@@ -60,6 +64,7 @@ type SyncState struct {
 	LastSync     time.Time
 	Note         string // non-fatal note shown to the user
 	FiltersHash  string // filter.Set.Fingerprint of the filters the sync applied
+	CalendarTZ   string // time zone of the target calendar
 }
 
 // Store is a SQLite-backed store.
@@ -204,7 +209,7 @@ func newID() string {
 }
 
 const mappingColumns = `id, user_email, ics_url, calendar_id, calendar_name, etag,
-	last_modified, content_hash, last_sync, last_error, note, filters_hash, created_at`
+	last_modified, content_hash, last_sync, last_error, note, filters_hash, calendar_tz, created_at`
 
 // Mapping returns the mapping by ID; a missing mapping wraps sql.ErrNoRows.
 func (s *Store) Mapping(ctx context.Context, id string) (Mapping, error) {
@@ -263,7 +268,7 @@ func scanMapping(row interface{ Scan(dest ...any) error }) (Mapping, error) {
 		lastSync sql.NullTime
 	)
 	err := row.Scan(&m.ID, &m.UserEmail, &icsURL, &m.CalendarID, &m.CalendarName, &m.ETag,
-		&m.LastModified, &m.ContentHash, &lastSync, &m.LastError, &m.Note, &m.FiltersHash, &m.CreatedAt)
+		&m.LastModified, &m.ContentHash, &lastSync, &m.LastError, &m.Note, &m.FiltersHash, &m.CalendarTZ, &m.CreatedAt)
 	if err != nil {
 		return Mapping{}, err
 	}
@@ -284,8 +289,8 @@ func (s *Store) DeleteMapping(ctx context.Context, id string) error {
 // clears the last error.
 func (s *Store) RecordSync(ctx context.Context, id string, st SyncState) error {
 	err := s.exec(ctx, `UPDATE mappings SET etag = ?, last_modified = ?, content_hash = ?,
-		last_sync = ?, note = ?, filters_hash = ?, last_error = '' WHERE id = ?`,
-		st.ETag, st.LastModified, st.ContentHash, st.LastSync.UTC(), st.Note, st.FiltersHash, id)
+		last_sync = ?, note = ?, filters_hash = ?, calendar_tz = ?, last_error = '' WHERE id = ?`,
+		st.ETag, st.LastModified, st.ContentHash, st.LastSync.UTC(), st.Note, st.FiltersHash, st.CalendarTZ, id)
 	if err != nil {
 		return fmt.Errorf("record sync %s: %w", id, err)
 	}
@@ -309,6 +314,57 @@ func (s *Store) ResetFeed(ctx context.Context, id string) error {
 		return fmt.Errorf("reset feed %s: %w", id, err)
 	}
 	return nil
+}
+
+// SaveFeedBody stores the feed body of mapping id gzipped, with its
+// ics.Hash, in place of the previous one.
+func (s *Store) SaveFeedBody(ctx context.Context, id, hash string, body []byte) error {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		return fmt.Errorf("gzip feed body: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("close gzip: %w", err)
+	}
+
+	_, err := s.db.ExecContext(ctx, `INSERT INTO feed_bodies (mapping_id, hash, body) VALUES (?, ?, ?)
+		ON CONFLICT (mapping_id) DO UPDATE SET hash = excluded.hash, body = excluded.body`,
+		id, hash, buf.Bytes())
+	if err != nil {
+		return fmt.Errorf("upsert feed body %s: %w", id, err)
+	}
+	return nil
+}
+
+// FeedBodyHash returns the hash of the stored feed body of mapping id
+// without reading the body; none wraps sql.ErrNoRows.
+func (s *Store) FeedBodyHash(ctx context.Context, id string) (string, error) {
+	var hash string
+	err := s.db.QueryRowContext(ctx, `SELECT hash FROM feed_bodies WHERE mapping_id = ?`, id).Scan(&hash)
+	if err != nil {
+		return "", fmt.Errorf("select feed body hash %s: %w", id, err)
+	}
+	return hash, nil
+}
+
+// FeedBody returns the stored feed body of mapping id, gunzipped, and its
+// hash; none wraps sql.ErrNoRows.
+func (s *Store) FeedBody(ctx context.Context, id string) (hash string, body []byte, err error) {
+	var gz []byte
+	err = s.db.QueryRowContext(ctx, `SELECT hash, body FROM feed_bodies WHERE mapping_id = ?`, id).Scan(&hash, &gz)
+	if err != nil {
+		return "", nil, fmt.Errorf("select feed body %s: %w", id, err)
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return "", nil, fmt.Errorf("open gzip of feed body %s: %w", id, err)
+	}
+	if body, err = io.ReadAll(zr); err != nil {
+		return "", nil, fmt.Errorf("gunzip feed body %s: %w", id, err)
+	}
+	return hash, body, nil
 }
 
 const ruleColumns = `id, mapping_id, name, enabled, match, conditions, created_at`

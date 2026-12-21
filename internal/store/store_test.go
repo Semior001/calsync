@@ -158,8 +158,8 @@ func TestOpen_FiltersMigration(t *testing.T) {
 
 	m, err := s.Mapping(ctx, "m")
 	require.NoError(t, err)
-	assert.Equal(t, `"e1"`, m.ETag, "feed state kept: no filters is the fingerprint ''")
-	assert.Equal(t, "h1", m.ContentHash)
+	// 0005 clears the ETag; the content hash is the feed state both keep
+	assert.Equal(t, "h1", m.ContentHash, "feed state kept: no filters is the fingerprint ''")
 	assert.Empty(t, m.FiltersHash)
 
 	rs, err := s.Rules(ctx, "m")
@@ -168,6 +168,35 @@ func TestOpen_FiltersMigration(t *testing.T) {
 	hs, err := s.Hides(ctx, "m")
 	require.NoError(t, err)
 	assert.Empty(t, hs)
+}
+
+func TestOpen_FeedCacheMigration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "calsync.db")
+
+	// a version 4 database with feed state set
+	s := openAtVersionWithUser(t, path, 4)
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx, `INSERT INTO mappings (id, user_email, ics_url, calendar_id, calendar_name,
+			etag, last_modified, content_hash, filters_hash, created_at)
+		VALUES ('m', 'a@x', 'https://x.test/f.ics', 'cal-m', 'n', '"e1"', 'Mon, 01 Jan 2026 00:00:00 GMT', 'h1', 'f1', ?)`, now)
+	require.NoError(t, err)
+	require.NoError(t, s.db.Close())
+
+	s, err = Open(ctx, path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	m, err := s.Mapping(ctx, "m")
+	require.NoError(t, err)
+	assert.Empty(t, m.ETag, "validators cleared, so the next fetch is a 200")
+	assert.Empty(t, m.LastModified)
+	assert.Equal(t, "h1", m.ContentHash, "content hash kept, so nothing is imported again")
+	assert.Equal(t, "f1", m.FiltersHash)
+	assert.Empty(t, m.CalendarTZ)
+
+	_, err = s.FeedBodyHash(ctx, "m")
+	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 
 func TestOpen_Pragmas(t *testing.T) {
@@ -267,6 +296,7 @@ func TestMappings(t *testing.T) {
 		assert.True(t, m.LastSync.IsZero())
 		assert.Empty(t, m.LastError)
 		assert.Empty(t, m.FiltersHash)
+		assert.Empty(t, m.CalendarTZ)
 		assert.True(t, a1.CreatedAt.Equal(m.CreatedAt))
 	})
 
@@ -295,10 +325,11 @@ func TestMappings(t *testing.T) {
 		require.NoError(t, s.RecordError(ctx, a1.ID, "boom"))
 		at := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 		require.NoError(t, s.RecordSync(ctx, a1.ID, SyncState{ETag: `"e1"`, LastModified: "Mon, 14 Dec 2026 10:00:00 GMT",
-			ContentHash: "h1", LastSync: at, Note: "2 events skipped", FiltersHash: "f1"}))
+			ContentHash: "h1", LastSync: at, Note: "2 events skipped", FiltersHash: "f1", CalendarTZ: "Europe/Berlin"}))
 		m, err := s.Mapping(ctx, a1.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "f1", m.FiltersHash)
+		assert.Equal(t, "Europe/Berlin", m.CalendarTZ)
 		assert.Equal(t, `"e1"`, m.ETag)
 		assert.Equal(t, "Mon, 14 Dec 2026 10:00:00 GMT", m.LastModified)
 		assert.Equal(t, "h1", m.ContentHash)
@@ -310,6 +341,7 @@ func TestMappings(t *testing.T) {
 		m, err = s.Mapping(ctx, a1.ID)
 		require.NoError(t, err)
 		assert.Empty(t, m.FiltersHash, "no filters recorded as ''")
+		assert.Empty(t, m.CalendarTZ, "RecordSync writes the whole state")
 	})
 
 	t.Run("record error keeps sync state", func(t *testing.T) {
@@ -628,5 +660,125 @@ func TestFilters(t *testing.T) {
 		hs, err := s.Hides(ctx, b.ID)
 		require.NoError(t, err)
 		assert.Len(t, hs, 1)
+	})
+}
+
+func TestFeedBodies(t *testing.T) {
+	ctx := t.Context()
+	// seed opens a store of its own for each subtest, with mappings a and b
+	seed := func(t *testing.T) (s *Store, a, b Mapping) {
+		t.Helper()
+		s, _ = openStore(t)
+		require.NoError(t, s.UpsertUser(ctx, "a@example.com", "rt"))
+		a, err := s.CreateMapping(ctx, Mapping{UserEmail: "a@example.com", ICSURL: "https://x.test/a.ics",
+			CalendarID: "cal-a", CalendarName: "A"})
+		require.NoError(t, err)
+		b, err = s.CreateMapping(ctx, Mapping{UserEmail: "a@example.com", ICSURL: "https://x.test/b.ics",
+			CalendarID: "cal-b", CalendarName: "B"})
+		require.NoError(t, err)
+		return s, a, b
+	}
+	body := []byte(strings.Repeat("BEGIN:VEVENT\r\nSUMMARY:standup\r\nEND:VEVENT\r\n", 100))
+
+	t.Run("none", func(t *testing.T) {
+		s, a, _ := seed(t)
+		_, err := s.FeedBodyHash(ctx, a.ID)
+		require.ErrorIs(t, err, sql.ErrNoRows)
+		_, _, err = s.FeedBody(ctx, a.ID)
+		require.ErrorIs(t, err, sql.ErrNoRows)
+	})
+
+	t.Run("round trip", func(t *testing.T) {
+		s, a, b := seed(t)
+		require.NoError(t, s.SaveFeedBody(ctx, a.ID, "h1", body))
+
+		hash, err := s.FeedBodyHash(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "h1", hash)
+
+		hash, got, err := s.FeedBody(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "h1", hash)
+		assert.Equal(t, body, got)
+
+		var stored []byte
+		require.NoError(t, s.db.QueryRowContext(ctx,
+			`SELECT body FROM feed_bodies WHERE mapping_id = ?`, a.ID).Scan(&stored))
+		assert.Less(t, len(stored), len(body), "stored gzipped")
+
+		_, err = s.FeedBodyHash(ctx, b.ID)
+		require.ErrorIs(t, err, sql.ErrNoRows, "other mappings have no body")
+	})
+
+	t.Run("upsert replaces", func(t *testing.T) {
+		s, a, _ := seed(t)
+		require.NoError(t, s.SaveFeedBody(ctx, a.ID, "h1", body))
+		require.NoError(t, s.SaveFeedBody(ctx, a.ID, "h2", []byte("new body")))
+
+		hash, got, err := s.FeedBody(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "h2", hash)
+		assert.Equal(t, []byte("new body"), got)
+
+		var n int
+		require.NoError(t, s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM feed_bodies WHERE mapping_id = ?`, a.ID).Scan(&n))
+		assert.Equal(t, 1, n)
+	})
+
+	t.Run("missing mapping", func(t *testing.T) {
+		s, _, _ := seed(t)
+		err := s.SaveFeedBody(ctx, "missing", "h1", body)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FOREIGN KEY")
+	})
+
+	t.Run("cascade on mapping delete", func(t *testing.T) {
+		s, a, b := seed(t)
+		require.NoError(t, s.SaveFeedBody(ctx, a.ID, "h1", body))
+		require.NoError(t, s.SaveFeedBody(ctx, b.ID, "h2", body))
+
+		require.NoError(t, s.DeleteMapping(ctx, a.ID))
+
+		var n int
+		require.NoError(t, s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM feed_bodies WHERE mapping_id = ?`, a.ID).Scan(&n))
+		assert.Zero(t, n, "body deleted")
+		hash, err := s.FeedBodyHash(ctx, b.ID)
+		require.NoError(t, err, "other bodies kept")
+		assert.Equal(t, "h2", hash)
+	})
+
+	t.Run("reset feed keeps the body", func(t *testing.T) {
+		s, a, _ := seed(t)
+		require.NoError(t, s.SaveFeedBody(ctx, a.ID, "h1", body))
+		require.NoError(t, s.ResetFeed(ctx, a.ID))
+		hash, err := s.FeedBodyHash(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "h1", hash)
+	})
+
+	t.Run("corrupt body", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			corrupt func(stored []byte) []byte
+		}{
+			{name: "not a gzip header", corrupt: func([]byte) []byte { return []byte("not gzip") }},
+			{name: "truncated gzip stream", corrupt: func(stored []byte) []byte { return stored[:len(stored)/2] }},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				s, a, _ := seed(t)
+				require.NoError(t, s.SaveFeedBody(ctx, a.ID, "h1", body))
+				var stored []byte
+				require.NoError(t, s.db.QueryRowContext(ctx,
+					`SELECT body FROM feed_bodies WHERE mapping_id = ?`, a.ID).Scan(&stored))
+				_, err := s.db.ExecContext(ctx, `UPDATE feed_bodies SET body = ? WHERE mapping_id = ?`,
+					tt.corrupt(stored), a.ID)
+				require.NoError(t, err)
+				_, _, err = s.FeedBody(ctx, a.ID)
+				require.Error(t, err)
+			})
+		}
 	})
 }
