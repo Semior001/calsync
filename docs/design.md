@@ -533,6 +533,64 @@ description to a feed event. calsync imports them into the Google copy.
   be one column and one branch in `Detail.Apply`. It waits for a feed
   that publishes real data the user wants to override.
 
+## Import and export of filters
+
+The filters page exports the rules and event details of a mapping as one
+JSON file. Another mapping, for example one of the same feed in another
+calendar, imports it. The format lives in `internal/rest/transfer.go`.
+It is a UI file, not a domain type.
+
+```json
+{
+  "version": 1,
+  "rules": [{"name": "...", "enabled": true, "match": "all",
+             "conditions": [{"field": "title", "op": "contains", "value": "x"}]}],
+  "details": [{"uid": "...", "key": "", "summary": "...",
+               "location": "...", "description": "..."}]
+}
+```
+
+- The file holds only rules and details. Rule IDs, the mapping ID,
+  creation times, hides, the feed URL, the calendar and the feed state
+  stay out.
+- Import is all or nothing. Every entry is checked first, as the forms
+  check it. One bad entry rejects the file with its index and name
+  (`Rule 3 "standup"`, `Detail 2`), and nothing is stored. Rule checks
+  that do not depend on the form live in `rest.checkRule`, which the rule
+  form and import share.
+  `Set.Validate` is not enough: it names rules by ID, which a file lacks.
+- Rules are added next to the existing ones, in file order, under new
+  IDs, with their `enabled` flag. Each rule gets its own later
+  `created_at`, since `Store.Rules` orders by it. A file imported twice
+  adds its rules twice.
+- A detail overwrites the stored detail with the same UID and key. Other
+  stored details stay. Within one file the last detail of a UID and key
+  wins.
+- Details are normalised like the details form: trimmed, CRLF to LF. An
+  empty UID and an empty detail are rejected; the form deletes an empty
+  detail, a file cannot.
+- A detail whose event is not in the feed is left out, and the filters
+  page shows how many (`?skipped=N`). Such an orphan could not be opened
+  or deleted in the UI. Stored details are never removed when their event
+  leaves the feed, so an export often carries orphans; rejecting them
+  would make old exports fail to import, even into their own mapping.
+- A file with details needs the feed: when it cannot be loaded, import
+  stores nothing and shows the feed error. Unlike the details form, it
+  does not skip the check, since that would store orphans in bulk. The
+  first failure stops the check, so a feed that is down is fetched once
+  per import, not once per detail. A loaded feed is cached, so the
+  details after the first do not fetch again.
+- `Store.Import` writes the rules and details in one transaction. It runs
+  outside `Syncer.mu`, like the rule and detail saves. A successful
+  import triggers a sync; the fingerprint change imports the feed again.
+- The file is strict: unknown fields at any level, a value of the wrong
+  type and text after the JSON object reject it, and `version` must be 1.
+  The request body, multipart envelope included, is capped at 1 MiB.
+  Every error in the upload or the file renders with status 200, since
+  htmx 2 does not swap 4xx.
+- The route applies the cap before `requireUser`, since its CSRF fallback
+  (`r.PostFormValue`) parses the whole multipart body.
+
 ## Empty feed
 
 A broken upstream can return a valid but empty calendar. Without a guard,

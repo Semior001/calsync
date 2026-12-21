@@ -22,6 +22,10 @@ and writes them to your Google calendar on each sync. The filters page
 keeps the parsed feed and the calendar time zone in server memory for 5
 minutes.
 
+"Export rules and details" on the filters page writes the rules and event
+details of a feed to a file on your own device. The file holds no feed URL,
+calendar or account data. calsync keeps no copy of it.
+
 The browser keeps two cookies: a signed session cookie for up to 30 days,
 and a short-lived cookie for the sign-in flow. calsync sets no tracking or
 analytics cookies.

@@ -46,10 +46,13 @@ sync when behaviour, options or deployment change.
   `web/`), Google sign-in, session and CSRF, mapping handlers, and the
   filters page and hides (`filters.go`, `filters.html`), the event
   details modal (`details.go`, `details.html`), the week grid
-  layout (`week.go`) and the rule builder (`rules.go`, `rule.html`). Rule
+  layout (`week.go`), the rule builder (`rules.go`, `rule.html`) and the
+  filters file export and import (`transfer.go`). Rule
   builder inputs are indexed `cond-N-field/op/value/unit` (`condName`);
-  a successful save answers `HX-Redirect`,
-  with `?busy=1` when `Trigger` returns false.
+  a successful save or import answers `HX-Redirect`,
+  with `?busy=1` when `Trigger` returns false; an import adds
+  `?skipped=N` for details left out. `normalDetail` trims a detail for
+  the details form and import.
 - `internal/redact` - `redact.Secret` for every secret and every ICS URL.
 - `internal/allowlist` - `allowlist.Emails`, the `ALLOWED_EMAILS` match shared
   by sign-in and sync.
@@ -91,6 +94,9 @@ sync when behaviour, options or deployment change.
   on every tick.
   A change to `Event` or `Time` re-imports every mapping once
   (`docs/design.md`, "Feed state").
+- Rule checks that do not depend on the form go in `rest.checkRule`.
+  `parseRule` and import both call it, so an imported rule passes the
+  same checks as a saved one.
 - Form errors in `rest` return 200, since htmx 2 does not swap 4xx.
 - Scope `htmx-request` styles to the requesting element, never an ancestor
   (`button.htmx-request .spinner`): pending rows poll, so the `<tr>` gets

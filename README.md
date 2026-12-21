@@ -77,8 +77,13 @@ button counts its rules.
   details. The week view marks events with your details. Title rules match
   the title after your details fill it in. A rule that hides a whole
   series also hides an occurrence you titled.
+- "Export rules and details" downloads the rules and details of the feed
+  as a JSON file. "Import" adds the rules of such a file to the feed and
+  replaces its details of the same events. Hides are not in the file. A
+  file with one bad entry stores nothing and shows why. Details for
+  events not in this feed are left out, and the page says how many.
 
-A save applies at once and starts a sync. "busy, try again" means the sync
+A save or import applies at once and starts a sync. "busy, try again" means the sync
 queue was full: the change applies on the next scheduled sync.
 
 ## What calsync changes in your calendars
