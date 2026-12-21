@@ -782,3 +782,94 @@ func TestFeedBodies(t *testing.T) {
 		}
 	})
 }
+
+func TestDetails(t *testing.T) {
+	ctx := t.Context()
+	// seed opens a store of its own for each subtest, with mappings a and b
+	seed := func(t *testing.T) (s *Store, a, b Mapping) {
+		t.Helper()
+		s, _ = openStore(t)
+		require.NoError(t, s.UpsertUser(ctx, "a@example.com", "rt"))
+		a, err := s.CreateMapping(ctx, Mapping{UserEmail: "a@example.com", ICSURL: "https://x.test/a.ics",
+			CalendarID: "cal-a", CalendarName: "A"})
+		require.NoError(t, err)
+		b, err = s.CreateMapping(ctx, Mapping{UserEmail: "a@example.com", ICSURL: "https://x.test/b.ics",
+			CalendarID: "cal-b", CalendarName: "B"})
+		require.NoError(t, err)
+		return s, a, b
+	}
+
+	t.Run("save, update and list", func(t *testing.T) {
+		s, a, b := seed(t)
+		u2 := filter.Detail{UID: "u2", Summary: "Lunch"}
+		occ := filter.Detail{UID: "u1", Key: "2026-12-18T10:00:00Z", Description: "agenda"}
+		series := filter.Detail{UID: "u1", Summary: "Standup", Location: "Room 1"}
+		require.NoError(t, s.SaveDetail(ctx, a.ID, u2))
+		require.NoError(t, s.SaveDetail(ctx, a.ID, occ))
+		require.NoError(t, s.SaveDetail(ctx, a.ID, series))
+		require.NoError(t, s.SaveDetail(ctx, b.ID, filter.Detail{UID: "u1", Summary: "other"}))
+
+		ds, err := s.Details(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, []filter.Detail{series, occ, u2}, ds, "ordered by UID and key")
+
+		series = filter.Detail{UID: "u1", Summary: "Daily", Description: "notes"}
+		require.NoError(t, s.SaveDetail(ctx, a.ID, series))
+		ds, err = s.Details(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, []filter.Detail{series, occ, u2}, ds, "updated in place, location cleared")
+
+		ds, err = s.Details(ctx, b.ID)
+		require.NoError(t, err)
+		assert.Equal(t, []filter.Detail{{UID: "u1", Summary: "other"}}, ds, "details of another mapping kept")
+	})
+
+	t.Run("none", func(t *testing.T) {
+		s, a, _ := seed(t)
+		ds, err := s.Details(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Empty(t, ds)
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		s, a, b := seed(t)
+		require.NoError(t, s.SaveDetail(ctx, a.ID, filter.Detail{UID: "u1", Summary: "S"}))
+		require.NoError(t, s.SaveDetail(ctx, a.ID, filter.Detail{UID: "u1", Key: "2026-12-18", Summary: "O"}))
+		require.NoError(t, s.SaveDetail(ctx, b.ID, filter.Detail{UID: "u1", Summary: "S"}))
+
+		require.NoError(t, s.DeleteDetail(ctx, a.ID, filter.Detail{UID: "u1"}))
+		ds, err := s.Details(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, []filter.Detail{{UID: "u1", Key: "2026-12-18", Summary: "O"}}, ds)
+
+		require.ErrorIs(t, s.DeleteDetail(ctx, a.ID, filter.Detail{UID: "u1"}), sql.ErrNoRows)
+		require.ErrorIs(t, s.DeleteDetail(ctx, a.ID, filter.Detail{UID: "missing"}), sql.ErrNoRows)
+
+		ds, err = s.Details(ctx, b.ID)
+		require.NoError(t, err)
+		assert.Len(t, ds, 1, "details of another mapping kept")
+	})
+
+	t.Run("detail of a missing mapping", func(t *testing.T) {
+		s, _, _ := seed(t)
+		err := s.SaveDetail(ctx, "missing", filter.Detail{UID: "u1", Summary: "S"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FOREIGN KEY")
+	})
+
+	t.Run("cascade on mapping delete", func(t *testing.T) {
+		s, a, b := seed(t)
+		require.NoError(t, s.SaveDetail(ctx, a.ID, filter.Detail{UID: "u1", Summary: "S"}))
+		require.NoError(t, s.SaveDetail(ctx, b.ID, filter.Detail{UID: "u1", Summary: "S"}))
+
+		require.NoError(t, s.DeleteMapping(ctx, a.ID))
+
+		var n int
+		require.NoError(t, s.db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM event_details WHERE mapping_id = ?`, a.ID).Scan(&n))
+		assert.Zero(t, n, "details deleted")
+		ds, err := s.Details(ctx, b.ID)
+		require.NoError(t, err)
+		assert.Len(t, ds, 1)
+	})
+}

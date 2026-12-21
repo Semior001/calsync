@@ -511,6 +511,55 @@ func (s *Store) Unhide(ctx context.Context, mappingID string, h filter.Hide) err
 	return nil
 }
 
+// Details returns the event details of the mapping, ordered by UID and
+// key.
+func (s *Store) Details(ctx context.Context, mappingID string) ([]filter.Detail, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT uid, key, summary, description, location
+		FROM event_details WHERE mapping_id = ? ORDER BY uid, key`, mappingID)
+	if err != nil {
+		return nil, fmt.Errorf("select details of %s: %w", mappingID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var ds []filter.Detail
+	for rows.Next() {
+		var d filter.Detail
+		if err = rows.Scan(&d.UID, &d.Key, &d.Summary, &d.Description, &d.Location); err != nil {
+			return nil, fmt.Errorf("scan detail: %w", err)
+		}
+		ds = append(ds, d)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate details: %w", err)
+	}
+	return ds, nil
+}
+
+// SaveDetail stores detail d of the mapping, replacing the stored detail
+// of the same UID and key.
+func (s *Store) SaveDetail(ctx context.Context, mappingID string, d filter.Detail) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO event_details
+		(mapping_id, uid, key, summary, description, location) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (mapping_id, uid, key) DO UPDATE SET
+		summary = excluded.summary, description = excluded.description, location = excluded.location`,
+		mappingID, d.UID, d.Key, d.Summary, d.Description, d.Location)
+	if err != nil {
+		return fmt.Errorf("upsert detail: %w", err)
+	}
+	return nil
+}
+
+// DeleteDetail removes the detail of the mapping with the UID and key of
+// d; a missing detail wraps sql.ErrNoRows.
+func (s *Store) DeleteDetail(ctx context.Context, mappingID string, d filter.Detail) error {
+	err := s.exec(ctx, `DELETE FROM event_details WHERE mapping_id = ? AND uid = ? AND key = ?`,
+		mappingID, d.UID, d.Key)
+	if err != nil {
+		return fmt.Errorf("delete detail: %w", err)
+	}
+	return nil
+}
+
 // exec runs a statement that must affect a row; none wraps sql.ErrNoRows.
 func (s *Store) exec(ctx context.Context, query string, args ...any) error {
 	res, err := s.db.ExecContext(ctx, query, args...)
