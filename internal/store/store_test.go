@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -871,5 +872,117 @@ func TestDetails(t *testing.T) {
 		ds, err := s.Details(ctx, b.ID)
 		require.NoError(t, err)
 		assert.Len(t, ds, 1)
+	})
+}
+
+func TestImport(t *testing.T) {
+	ctx := t.Context()
+	// seed opens a store of its own for each subtest, with mappings a and b
+	seed := func(t *testing.T) (s *Store, path string, a, b Mapping) {
+		t.Helper()
+		s, path = openStore(t)
+		require.NoError(t, s.UpsertUser(ctx, "a@example.com", "rt"))
+		a, err := s.CreateMapping(ctx, Mapping{UserEmail: "a@example.com", ICSURL: "https://x.test/a.ics",
+			CalendarID: "cal-a", CalendarName: "A"})
+		require.NoError(t, err)
+		b, err = s.CreateMapping(ctx, Mapping{UserEmail: "a@example.com", ICSURL: "https://x.test/b.ics",
+			CalendarID: "cal-b", CalendarName: "B"})
+		require.NoError(t, err)
+		return s, path, a, b
+	}
+	rule := func(name string, enabled bool) filter.Rule {
+		return filter.Rule{Name: name, Enabled: enabled, Match: filter.MatchAll,
+			Conditions: []filter.Condition{{Field: filter.FieldTitle, Op: filter.OpContains, Value: name}}}
+	}
+
+	t.Run("merges rules and details", func(t *testing.T) {
+		s, _, a, b := seed(t)
+		old, err := s.SaveRule(ctx, filter.Rule{MappingID: a.ID, Name: "old", Enabled: true, Match: filter.MatchAny,
+			Conditions: []filter.Condition{{Field: filter.FieldTitle, Op: filter.OpContains, Value: "old"}}})
+		require.NoError(t, err)
+		require.NoError(t, s.SaveDetail(ctx, a.ID, filter.Detail{UID: "u1", Summary: "Old"}))
+		require.NoError(t, s.SaveDetail(ctx, a.ID, filter.Detail{UID: "u2", Summary: "Kept"}))
+
+		err = s.Import(ctx, a.ID, []filter.Rule{rule("c", true), rule("a", false), rule("b", true)},
+			[]filter.Detail{
+				{UID: "u1", Summary: "New", Location: "Room"},
+				{UID: "u3", Key: "2026-12-18T10:00:00Z", Description: "agenda"},
+			})
+		require.NoError(t, err)
+
+		rs, err := s.Rules(ctx, a.ID)
+		require.NoError(t, err)
+		require.Len(t, rs, 4)
+		assert.Equal(t, []string{"old", "c", "a", "b"}, lo.Map(rs, func(r filter.Rule, _ int) string { return r.Name }), "existing first, then file order")
+		assert.Equal(t, old.ID, rs[0].ID)
+		for _, r := range rs[1:] {
+			assert.Regexp(t, `^[0-9a-f]{16}$`, r.ID)
+			assert.NotEqual(t, old.ID, r.ID)
+			assert.Equal(t, a.ID, r.MappingID)
+			assert.Equal(t, filter.MatchAll, r.Match)
+			assert.Equal(t, []filter.Condition{{Field: filter.FieldTitle, Op: filter.OpContains, Value: r.Name}},
+				r.Conditions)
+		}
+		assert.Equal(t, []bool{true, true, false, true},
+			[]bool{rs[0].Enabled, rs[1].Enabled, rs[2].Enabled, rs[3].Enabled}, "enabled kept")
+
+		ds, err := s.Details(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, []filter.Detail{
+			{UID: "u1", Summary: "New", Location: "Room"},
+			{UID: "u2", Summary: "Kept"},
+			{UID: "u3", Key: "2026-12-18T10:00:00Z", Description: "agenda"},
+		}, ds)
+
+		rs, err = s.Rules(ctx, b.ID)
+		require.NoError(t, err)
+		assert.Empty(t, rs, "other mapping untouched")
+	})
+
+	t.Run("duplicate detail, last one wins", func(t *testing.T) {
+		s, _, a, _ := seed(t)
+		err := s.Import(ctx, a.ID, nil, []filter.Detail{
+			{UID: "u1", Summary: "first"},
+			{UID: "u1", Summary: "second"},
+		})
+		require.NoError(t, err)
+		ds, err := s.Details(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, []filter.Detail{{UID: "u1", Summary: "second"}}, ds)
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		s, _, a, _ := seed(t)
+		require.NoError(t, s.Import(ctx, a.ID, nil, nil))
+	})
+
+	t.Run("failure after a write rolls back", func(t *testing.T) {
+		s, path, a, _ := seed(t)
+		existing, err := s.SaveRule(ctx, filter.Rule{MappingID: a.ID, Name: "existing", Enabled: true,
+			Match: filter.MatchAll, Conditions: []filter.Condition{{Field: filter.FieldTitle, Op: filter.OpContains, Value: "x"}}})
+		require.NoError(t, err)
+
+		db, err := sql.Open("sqlite", path)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		_, err = db.ExecContext(ctx, `ALTER TABLE event_details RENAME TO event_details_broken`)
+		require.NoError(t, err)
+
+		err = s.Import(ctx, a.ID, []filter.Rule{rule("a", true), rule("b", true)},
+			[]filter.Detail{{UID: "u1", Summary: "S"}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "upsert detail 0")
+
+		rs, err := s.Rules(ctx, a.ID)
+		require.NoError(t, err)
+		require.Len(t, rs, 1, "no new rules")
+		assert.Equal(t, existing.ID, rs[0].ID)
+	})
+
+	t.Run("missing mapping", func(t *testing.T) {
+		s, _, _, _ := seed(t)
+		err := s.Import(ctx, "missing", []filter.Rule{rule("a", true)}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "FOREIGN KEY")
 	})
 }

@@ -417,6 +417,16 @@ func scanRule(row interface{ Scan(dest ...any) error }) (filter.Rule, error) {
 	return r, nil
 }
 
+// insertRule and upsertDetail are shared by the single saves and Import.
+const (
+	insertRule = `INSERT INTO filter_rules (id, mapping_id, name, enabled, match, conditions, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`
+	upsertDetail = `INSERT INTO event_details
+		(mapping_id, uid, key, summary, description, location) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (mapping_id, uid, key) DO UPDATE SET
+		summary = excluded.summary, description = excluded.description, location = excluded.location`
+)
+
 // SaveRule inserts a rule with an empty ID under a new random ID, or
 // updates the name, match and conditions of the rule with r.ID of mapping
 // r.MappingID, and returns the stored rule. An update keeps Enabled, so it
@@ -439,8 +449,7 @@ func (s *Store) SaveRule(ctx context.Context, r filter.Rule) (filter.Rule, error
 
 	r.ID = newID()
 	r.CreatedAt = time.Now().UTC()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO filter_rules (id, mapping_id, name, enabled, match, conditions, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, r.ID, r.MappingID, r.Name, r.Enabled, r.Match, string(conds), r.CreatedAt)
+	_, err = s.db.ExecContext(ctx, insertRule, r.ID, r.MappingID, r.Name, r.Enabled, r.Match, string(conds), r.CreatedAt)
 	if err != nil {
 		return filter.Rule{}, fmt.Errorf("insert rule: %w", err)
 	}
@@ -538,10 +547,7 @@ func (s *Store) Details(ctx context.Context, mappingID string) ([]filter.Detail,
 // SaveDetail stores detail d of the mapping, replacing the stored detail
 // of the same UID and key.
 func (s *Store) SaveDetail(ctx context.Context, mappingID string, d filter.Detail) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO event_details
-		(mapping_id, uid, key, summary, description, location) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT (mapping_id, uid, key) DO UPDATE SET
-		summary = excluded.summary, description = excluded.description, location = excluded.location`,
+	_, err := s.db.ExecContext(ctx, upsertDetail,
 		mappingID, d.UID, d.Key, d.Summary, d.Description, d.Location)
 	if err != nil {
 		return fmt.Errorf("upsert detail: %w", err)
@@ -556,6 +562,45 @@ func (s *Store) DeleteDetail(ctx context.Context, mappingID string, d filter.Det
 		mappingID, d.UID, d.Key)
 	if err != nil {
 		return fmt.Errorf("delete detail: %w", err)
+	}
+	return nil
+}
+
+// Import adds rules to the mapping under new random IDs and stores
+// details, replacing stored details of the same UID and key, in one
+// transaction: on error nothing is stored. Rules keep their Enabled flag
+// and the order of the slice.
+func (s *Store) Import(ctx context.Context, mappingID string, rules []filter.Rule, details []filter.Detail) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Rules orders by created_at, so each rule gets its own later time
+	now := time.Now().UTC()
+	for i, r := range rules {
+		conds, err := json.Marshal(r.Conditions)
+		if err != nil {
+			return fmt.Errorf("encode conditions of rule %d: %w", i, err)
+		}
+		_, err = tx.ExecContext(ctx, insertRule, newID(), mappingID, r.Name, r.Enabled, r.Match, string(conds),
+			now.Add(time.Duration(i)*time.Microsecond))
+		if err != nil {
+			return fmt.Errorf("insert rule %d: %w", i, err)
+		}
+	}
+
+	for i, d := range details {
+		_, err = tx.ExecContext(ctx, upsertDetail,
+			mappingID, d.UID, d.Key, d.Summary, d.Description, d.Location)
+		if err != nil {
+			return fmt.Errorf("upsert detail %d: %w", i, err)
+		}
+	}
+
+	if err = tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
 	}
 	return nil
 }
