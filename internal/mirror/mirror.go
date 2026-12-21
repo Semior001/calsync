@@ -321,12 +321,22 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 
 	// an unchanged feed keeps the note of the sync that applied it
 	unchanged := store.SyncState{ETag: m.ETag, LastModified: m.LastModified, ContentHash: m.ContentHash,
-		LastSync: time.Now(), Note: m.Note, FiltersHash: fp}
+		LastSync: time.Now(), Note: m.Note, FiltersHash: fp, CalendarTZ: tz}
 	if feed.NotModified {
 		// a 304 to a fetch without validators applied no filters: keep the
 		// old fingerprint, so the next sync tries again
 		if refilter {
 			unchanged.FiltersHash = m.FiltersHash
+		}
+		// a sync that failed after storing its body leaves a body the
+		// calendar does not hold; without validators the next fetch is a
+		// 200 that stores the applied feed again
+		stored, err := s.Store.FeedBodyHash(ctx, m.ID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return store.SyncState{}, fmt.Errorf("check feed body hash: %w", err)
+		}
+		if stored != m.ContentHash {
+			unchanged.ETag, unchanged.LastModified = "", ""
 		}
 		return unchanged, nil
 	}
@@ -339,6 +349,30 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 	hash, err := ics.Hash(events)
 	if err != nil {
 		return store.SyncState{}, fmt.Errorf("hash events: %w", err)
+	}
+	// the week view reads the body sync fetched; it is saved before the
+	// unchanged-hash return, so a mapping applied before bodies were stored
+	// gets one, and before any calendar change, so the page shows the feed
+	// even when apply fails
+	saveBody := func() error {
+		stored, err := s.Store.FeedBodyHash(ctx, m.ID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("load feed body hash: %w", err)
+		}
+		if stored == hash {
+			return nil
+		}
+		if err = s.Store.SaveFeedBody(ctx, m.ID, hash, feed.Body); err != nil {
+			return fmt.Errorf("save feed body: %w", err)
+		}
+		return nil
+	}
+	// an empty feed is saved only once the empty-feed guard lets it through;
+	// one equal to the applied hash already passed it
+	if len(events) > 0 || hash == m.ContentHash {
+		if err := saveBody(); err != nil {
+			return store.SyncState{}, fmt.Errorf("store feed: %w", err)
+		}
 	}
 	if hash == m.ContentHash && !refilter {
 		unchanged.ETag, unchanged.LastModified = feed.ETag, feed.LastModified
@@ -355,6 +389,13 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 	if err != nil {
 		return store.SyncState{}, err
 	}
+	// the guard kept the copies of a non-empty feed; past it, an empty feed
+	// is what Google ends up with, so the week view shows it too
+	if len(events) == 0 {
+		if err = saveBody(); err != nil {
+			return store.SyncState{}, fmt.Errorf("store empty feed: %w", err)
+		}
+	}
 
 	// a half-applied feed must be applied again even if it comes back
 	// unchanged, so its validators and hash are dropped before the first
@@ -369,7 +410,7 @@ func (s *Syncer) sync(ctx context.Context, m store.Mapping) (store.SyncState, er
 	}
 
 	return store.SyncState{ETag: feed.ETag, LastModified: feed.LastModified, ContentHash: hash, LastSync: time.Now(),
-		Note: notes(skipped, rejected), FiltersHash: fp}, nil
+		Note: notes(skipped, rejected), FiltersHash: fp, CalendarTZ: tz}, nil
 }
 
 // notes describes the feed events a sync skipped; empty when none were.

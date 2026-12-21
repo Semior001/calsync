@@ -773,6 +773,224 @@ func TestSyncer_SyncMapping(t *testing.T) {
 	})
 }
 
+// execDB runs a statement on the env's database outside the store.
+func (e *env) execDB(t *testing.T, query string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+e.dbPath)
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.ExecContext(t.Context(), query)
+	require.NoError(t, err)
+}
+
+// feedBody returns the stored feed body of the mapping.
+func (e *env) feedBody(t *testing.T) (hash, body string) {
+	t.Helper()
+	hash, b, err := e.store.FeedBody(t.Context(), e.m.ID)
+	require.NoError(t, err)
+	return hash, string(b)
+}
+
+// writeCalls returns the calendar API requests that are not reads.
+func (e *env) writeCalls() []string {
+	return lo.Filter(e.cal.Calls(), func(c string, _ int) bool { return !strings.HasPrefix(c, http.MethodGet) })
+}
+
+func TestSyncer_SyncMapping_FeedBody(t *testing.T) {
+	t.Run("200 stores the body and zone", func(t *testing.T) {
+		e := newEnv(t)
+		body := vcal(single("a@test"))
+		e.feed.set(body, `"v1"`)
+
+		m := e.sync(t)
+		assert.Equal(t, "Europe/Berlin", m.CalendarTZ)
+		hash, stored := e.feedBody(t)
+		assert.Equal(t, m.ContentHash, hash)
+		assert.Equal(t, body, stored)
+	})
+
+	t.Run("304 writes no body and stores the zone", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		e.sync(t)
+		// a body hash no sync computes, so a write would show
+		e.execDB(t, `UPDATE feed_bodies SET hash = 'marker'`)
+		e.execDB(t, `UPDATE mappings SET calendar_tz = ''`)
+
+		m := e.sync(t)
+		require.Equal(t, 1, e.feed.notModifiedCount())
+		assert.Equal(t, "Europe/Berlin", m.CalendarTZ)
+		hash, err := e.store.FeedBodyHash(t.Context(), e.m.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "marker", hash)
+	})
+
+	t.Run("hash equal to the stored body hash writes no body and stores the zone", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		first := e.sync(t)
+		// the same hash with another body shows whether the body was written
+		require.NoError(t, e.store.SaveFeedBody(t.Context(), e.m.ID, first.ContentHash, []byte("marker")))
+		e.execDB(t, `UPDATE mappings SET calendar_tz = ''`)
+
+		e.feed.set(vcal(single("a@test")), `"v2"`)
+		m := e.sync(t)
+		require.Zero(t, e.feed.notModifiedCount())
+		assert.Equal(t, "Europe/Berlin", m.CalendarTZ)
+		_, stored := e.feedBody(t)
+		assert.Equal(t, "marker", stored)
+	})
+
+	t.Run("changed feed replaces the body", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		first := e.sync(t)
+
+		body := vcal(single("a@test"), single("b@test"))
+		e.feed.set(body, `"v2"`)
+		m := e.sync(t)
+		require.NotEqual(t, first.ContentHash, m.ContentHash)
+		hash, stored := e.feedBody(t)
+		assert.Equal(t, m.ContentHash, hash)
+		assert.Equal(t, body, stored)
+	})
+
+	t.Run("failed apply still stores the new body", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), `"v1"`)
+		e.sync(t)
+
+		body := vcal(single("a@test"), single("b@test"))
+		e.feed.set(body, `"v2"`)
+		e.cal.Fail(http.MethodPost, "/calendar/v3/calendars/"+calID+"/events/import", http.StatusForbidden)
+		m := e.sync(t)
+		require.Contains(t, m.LastError, "apply events: ")
+		_, stored := e.feedBody(t)
+		assert.Equal(t, body, stored)
+	})
+
+	t.Run("matching content hash without a body row stores the body and imports nothing", func(t *testing.T) {
+		e := newEnv(t)
+		body := vcal(single("a@test"))
+		e.feed.set(body, `"v1"`)
+		first := e.sync(t)
+		// the state after the upgrade: applied feed, no body, no validators
+		e.execDB(t, `DELETE FROM feed_bodies`)
+		e.execDB(t, `UPDATE mappings SET etag = '', last_modified = ''`)
+		imports := e.importCalls()
+
+		m := e.sync(t)
+		assert.Empty(t, m.LastError)
+		assert.Equal(t, first.ContentHash, m.ContentHash)
+		assert.Equal(t, imports, e.importCalls(), "no import call")
+		hash, stored := e.feedBody(t)
+		assert.Equal(t, first.ContentHash, hash)
+		assert.Equal(t, body, stored)
+	})
+
+	t.Run("empty feed the guard rejects keeps the previous body", func(t *testing.T) {
+		e := newEnv(t)
+		body := vcal(single("a@test"))
+		e.feed.set(body, "")
+		first := e.sync(t)
+
+		e.feed.set(vcal(), "")
+		require.Contains(t, e.sync(t).LastError, errEmptyFeed.Error())
+		hash, stored := e.feedBody(t)
+		assert.Equal(t, first.ContentHash, hash)
+		assert.Equal(t, body, stored)
+	})
+
+	t.Run("empty feed with no copies replaces the body", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		// the rule hides every event, so no copy is tagged
+		e.addRule(t, filter.Condition{Field: filter.FieldTitle, Op: filter.OpContains, Value: "@test"})
+		e.sync(t)
+		require.Empty(t, e.events())
+
+		empty := vcal()
+		e.feed.set(empty, "")
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+		hash, stored := e.feedBody(t)
+		assert.Equal(t, m.ContentHash, hash)
+		assert.Equal(t, empty, stored)
+	})
+
+	t.Run("applied empty feed without a body row stores the body", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(), "")
+		first := e.sync(t)
+		// the state after the upgrade: applied empty feed, no body
+		e.execDB(t, `DELETE FROM feed_bodies`)
+
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+		hash, _ := e.feedBody(t)
+		assert.Equal(t, first.ContentHash, hash)
+	})
+
+	t.Run("304 after a failed sync drops the validators", func(t *testing.T) {
+		e := newEnv(t)
+		body := vcal(single("a@test"))
+		e.feed.set(body, `"v1"`)
+		first := e.sync(t)
+
+		// the new body is stored, then listing the copies fails
+		e.feed.set(vcal(single("a@test"), single("b@test")), `"v2"`)
+		e.cal.Inject(http.MethodGet, "/calendar/v3/calendars/"+calID+"/events", gcaltest.Failure{
+			Status: http.StatusInternalServerError, Times: 1})
+		failed := e.sync(t)
+		require.NotEmpty(t, failed.LastError)
+		require.Equal(t, `"v1"`, failed.ETag)
+
+		e.feed.set(body, `"v1"`)
+		m := e.sync(t)
+		require.Equal(t, 1, e.feed.notModifiedCount())
+		assert.Empty(t, m.ETag, "the stored body is not the applied feed")
+
+		m = e.sync(t)
+		assert.Equal(t, 1, e.feed.notModifiedCount(), "fetched without validators")
+		assert.Equal(t, `"v1"`, m.ETag)
+		hash, stored := e.feedBody(t)
+		assert.Equal(t, first.ContentHash, hash)
+		assert.Equal(t, body, stored)
+	})
+
+	t.Run("empty first feed stores its body", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(), "")
+		m := e.sync(t)
+		require.Empty(t, m.LastError)
+		hash, _ := e.feedBody(t)
+		assert.Equal(t, m.ContentHash, hash)
+	})
+
+	t.Run("failed body hash read fails the sync before any calendar write", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		e.execDB(t, `DROP TABLE feed_bodies`)
+
+		m := e.sync(t)
+		assert.Contains(t, m.LastError, "load feed body hash: ")
+		assert.Empty(t, e.writeCalls())
+	})
+
+	t.Run("failed body write fails the sync before any calendar write", func(t *testing.T) {
+		e := newEnv(t)
+		e.feed.set(vcal(single("a@test")), "")
+		// the hash read works, the write fails
+		e.execDB(t, `CREATE TRIGGER fail_body BEFORE INSERT ON feed_bodies BEGIN SELECT RAISE(ABORT, 'no space'); END`)
+
+		m := e.sync(t)
+		assert.Contains(t, m.LastError, "save feed body: ")
+		assert.Empty(t, m.ContentHash)
+		assert.Empty(t, e.writeCalls())
+		assert.Empty(t, e.events())
+	})
+}
+
 func TestSyncer_SyncMapping_CancelledOverride(t *testing.T) {
 	tests := []struct {
 		name             string
