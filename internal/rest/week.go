@@ -43,12 +43,14 @@ type hourMark struct {
 
 // weekEvent is one occurrence in the grid.
 type weekEvent struct {
-	Value     string // form value, "uid|key"
-	Title     string
-	Time      string // "09:00-09:15", empty for all-day
-	Status    mirror.Status
-	Rule      string
-	Recurring bool
+	Value      string // form value, "uid|key"
+	Title      string
+	Time       string // "09:00-09:15", empty for all-day
+	Status     mirror.Status
+	Rule       string
+	Recurring  bool
+	Details    bool   // the user stored a detail for it
+	DetailsURL string // the details modal of the occurrence
 	// timed: position in hours from the top of the grid, and the column
 	// among the overlapping events of its day, of Slots
 	Top, Len    string
@@ -75,8 +77,9 @@ func weekLabel(monday time.Time) string {
 // newWeekGrid lays out the occurrences of wk: all-day ones in lanes across
 // the days they cover, timed ones in the column of the day they start,
 // cut at midnight, side by side when they overlap. The hours shown cover
-// gridFirstHour to gridLastHour and every timed event.
-func newWeekGrid(wk mirror.Week) weekGrid {
+// gridFirstHour to gridLastHour and every timed event. id is the mapping
+// of the details URLs.
+func newWeekGrid(wk mirror.Week, id string) weekGrid {
 	g := weekGrid{Days: make([]weekDay, 7)}
 	dayStarts := make([]time.Time, 8)
 	for i := range dayStarts {
@@ -93,7 +96,8 @@ func newWeekGrid(wk mirror.Week) weekGrid {
 	first, last := gridFirstHour*60, gridLastHour*60
 	for _, o := range wk.Occurrences {
 		ev := weekEvent{Value: o.UID + "|" + o.Key, Title: o.Title, Status: o.Status, Rule: o.Rule,
-			Recurring: o.Key != ""}
+			Recurring: o.Key != "", Details: o.Details}
+		ev.DetailsURL = detailsURL(id, wk.From.Format(time.DateOnly), ev.Value, "")
 
 		if o.AllDay {
 			col := max(ics.DaysBetween(wk.From, o.Start), 0)

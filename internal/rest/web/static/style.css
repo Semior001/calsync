@@ -26,6 +26,7 @@
   --you-line: #C98A2E;
   --rule-tint: #EEF0F3;
   --rule-line: #8A93A0;
+  --backdrop: rgb(24 32 43 / 0.4);
   --radius: 6px;
   --radius-panel: 10px;
   --control: 44px;
@@ -113,7 +114,7 @@ button.icon .spinner { position: absolute; inset: 0; margin: auto; background: v
   .spinner { animation-duration: 1.5s; }
 }
 
-input[type=url], input[type=text], input[type=number], select {
+input[type=url], input[type=text], input[type=number], select, textarea {
   width: 100%;
   height: var(--control);
   padding: 0 12px;
@@ -345,6 +346,9 @@ input[name=event]:checked { counter-increment: selected; }
 .week:has(input[name=event]:checked) .legend { display: none; }
 .week:has(input.recurring:checked) .act-series { display: inline-flex; }
 .week:has(input.hidden-by-you:checked) .act-unhide { display: inline-flex; }
+/* details edit one event: the form's change handler sets data-one */
+.week-actions .act-details { display: none; }
+.week[data-one=true] .act-details { display: inline-flex; }
 .legend { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
 .legend > span { display: flex; align-items: center; gap: 6px; }
 .swatch { width: 14px; height: 10px; border: 1px solid; border-radius: 3px; }
@@ -372,7 +376,7 @@ input[name=event]:checked { counter-increment: selected; }
 }
 
 /* an event is a checkbox styled as a block; rule-hidden ones are not
-   selectable and have no checkbox */
+   selectable and have no checkbox, they are a button opening the details */
 .ev {
   position: relative;
   overflow: hidden;
@@ -395,7 +399,10 @@ input[name=event]:checked { counter-increment: selected; }
 .ev.is-shown, .swatch.is-shown { background: var(--event-tint); border-color: var(--event-line); }
 .ev.is-manual, .swatch.is-manual { background: var(--you-tint); border-color: var(--you-line); border-style: dashed; }
 .ev.is-rule, .swatch.is-rule { background: var(--rule-tint); border-color: var(--rule-line); border-style: dashed; }
-.ev.is-rule { color: var(--muted); cursor: default; }
+.ev.is-rule { color: var(--muted); }
+button.ev { height: auto; justify-content: flex-start; gap: 0; font-weight: 400; text-align: left; }
+.details-mark { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
+.ev .details-mark { position: absolute; top: 3px; right: 3px; }
 .ev:has(input:checked), .ev:has(input:focus-visible) { z-index: 2; outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* rule builder */
@@ -408,6 +415,7 @@ input[name=event]:checked { counter-increment: selected; }
 .conditions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .condition { padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .condition .cond-text { width: 180px; }
+.condition .cond-hint { flex-basis: 100%; order: 1; font-size: 13px; }
 .condition .cond-amount { width: 80px; }
 .condition button.icon { margin-left: auto; }
 /* the joiner follows the match select and the row order, so adding,
@@ -431,3 +439,20 @@ button.danger:hover { background: var(--error-tint); color: var(--error); }
 .preview-when { font-size: 13px; color: var(--muted); }
 .preview-more { margin: 0; padding: 12px 20px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; font-size: 14px; color: var(--muted); }
 #rule-preview > .form-error { margin: 16px 20px; }
+
+/* event details modal */
+.details { width: min(560px, calc(100vw - 32px)); padding: 24px; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); color: var(--ink); }
+.details::backdrop { background: var(--backdrop); }
+.details-form { display: flex; flex-direction: column; gap: 16px; }
+.details-form h2 { margin: 0; font-size: 18px; }
+.details-scope { display: flex; flex-wrap: wrap; gap: 16px; margin: 0; padding: 0; border: 0; font-size: 14px; }
+.details-scope legend { padding: 0; margin-bottom: 6px; font-weight: 500; }
+.details-fields { display: flex; flex-direction: column; gap: 12px; }
+.details-fields label { display: flex; flex-direction: column; gap: 6px; font-size: 14px; font-weight: 500; }
+.details-fields textarea { height: auto; padding: 8px 12px; font: inherit; resize: vertical; }
+.details-preview { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 0; font-size: 14px; }
+.details-preview dt { color: var(--muted); }
+.details-preview dd { margin: 0; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.details-title { font-weight: 500; }
+.details-location { color: var(--muted); }
+.details-description { white-space: pre-wrap; overflow-wrap: anywhere; }

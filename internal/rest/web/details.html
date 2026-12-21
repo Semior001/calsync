@@ -1,0 +1,51 @@
+{{define "details" -}}
+<dialog id="details" class="details" aria-labelledby="details-h" hx-on::load="this.showModal()" hx-on:close="this.remove()">
+<form class="details-form" hx-post="/mappings/{{.ID}}/details?week={{.Week}}" hx-target="#details" hx-swap="outerHTML">
+<h2 id="details-h">Event details</h2>
+<input type="hidden" name="event" value="{{.Event}}">
+{{- if .Recurring}}
+<fieldset class="details-scope">
+<legend>Apply to</legend>
+<label><input type="radio" name="scope" value="occurrence"{{if eq .Scope "occurrence"}} checked{{end}} hx-get="{{.ScopeURL "occurrence"}}" hx-target="#details" hx-swap="outerHTML"> This occurrence</label>
+<label><input type="radio" name="scope" value="series"{{if eq .Scope "series"}} checked{{end}} hx-get="{{.ScopeURL "series"}}" hx-target="#details" hx-swap="outerHTML"> Whole series</label>
+</fieldset>
+{{- else}}
+<input type="hidden" name="scope" value="series">
+{{- end}}
+{{- if .Error}}
+<p class="form-error" role="alert">{{.Error}}</p>
+{{- end}}
+<p class="hint">The feed wins where it has real data: your title replaces only a generic title like "Busy", your location fills only an empty one, and your description goes below the feed's. Leave every field empty to remove the details.</p>
+<div class="details-fields">
+<label>Title <input type="text" name="summary" value="{{.Summary}}"></label>
+<label>Location <input type="text" name="location" value="{{.Location}}"></label>
+<label>Description <textarea name="description" rows="4">{{.Description}}</textarea></label>
+</div>
+{{- if .FeedError}}
+<p class="hint" role="status">{{.FeedError}}</p>
+{{- else if .Feed}}
+<dl class="details-preview">
+<dt>In the feed</dt>
+<dd>{{template "event-text" .Feed}}</dd>
+<dt>In Google</dt>
+<dd>{{template "event-text" .Google}}</dd>
+</dl>
+{{- end}}
+<div class="form-actions">
+<button type="submit" class="primary">Save</button>
+<button type="button" hx-on:click="this.closest('dialog').close()">Cancel</button>
+</div>
+</form>
+</dialog>
+{{- end}}
+
+{{define "event-text" -}}
+<span class="details-title">{{if .Summary}}{{.Summary}}{{else}}(no title){{end}}</span>
+{{- if .Location}}<span class="details-location">{{.Location}}</span>{{end}}
+{{- if .Description}}<span class="details-description">{{.Description}}</span>{{end}}
+{{- end}}
+
+{{define "details-saved" -}}
+{{template "week" .}}
+<dialog id="details" hx-swap-oob="delete"></dialog>
+{{- end}}

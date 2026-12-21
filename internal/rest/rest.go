@@ -75,6 +75,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /mappings/{id}", s.requireUser(s.getMapping))
 	mux.HandleFunc("GET /mappings/{id}/filters", s.requireUser(s.filters))
 	mux.HandleFunc("POST /mappings/{id}/hides", s.requireUser(s.hides))
+	mux.HandleFunc("GET /mappings/{id}/details", s.requireUser(s.detailsModal))
+	mux.HandleFunc("POST /mappings/{id}/details", s.requireUser(s.saveDetails))
 	mux.HandleFunc("GET /mappings/{id}/rules/new", s.requireUser(s.newRule))
 	mux.HandleFunc("GET /mappings/{id}/rules/condition", s.requireUser(s.conditionRow))
 	mux.HandleFunc("POST /mappings/{id}/rules/preview", s.requireUser(s.previewRule))

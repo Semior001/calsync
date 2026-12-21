@@ -65,7 +65,7 @@ func (s *Server) filters(w http.ResponseWriter, r *http.Request, sess session) {
 
 // hides applies the action of the week form to the selected events,
 // triggers a sync and renders the week again. Each event value is
-// "uid|key"; a key never holds "|", a UID may.
+// "uid|key", see parseEvent.
 func (s *Server) hides(w http.ResponseWriter, r *http.Request, sess session) {
 	ctx := r.Context()
 	m, ok := s.ownMapping(w, r, sess)
@@ -96,12 +96,12 @@ func (s *Server) hides(w http.ResponseWriter, r *http.Request, sess session) {
 	}
 	hs := make([]filter.Hide, 0, len(r.PostForm["event"]))
 	for _, v := range r.PostForm["event"] {
-		i := strings.LastIndex(v, "|")
-		if i <= 0 {
+		h, ok := parseEvent(v)
+		if !ok {
 			http.Error(w, "bad event", http.StatusBadRequest)
 			return
 		}
-		hs = append(hs, filter.Hide{UID: v[:i], Key: v[i+1:]})
+		hs = append(hs, h)
 	}
 
 	for _, h := range hs {
@@ -120,6 +120,16 @@ func (s *Server) hides(w http.ResponseWriter, r *http.Request, sess session) {
 	}
 	fp.Busy = busy
 	s.render(w, r, http.StatusOK, "week", fp)
+}
+
+// parseEvent splits the "uid|key" value of a week event; a key never
+// holds "|", a UID may. It reports false for a value with no UID.
+func parseEvent(v string) (filter.Hide, bool) {
+	i := strings.LastIndex(v, "|")
+	if i <= 0 {
+		return filter.Hide{}, false
+	}
+	return filter.Hide{UID: v[:i], Key: v[i+1:]}, true
 }
 
 // filtersPage loads the rules and the week of the week param of m, a
@@ -179,7 +189,7 @@ func (s *Server) filtersPage(ctx context.Context, m store.Mapping, week string) 
 			Matches: wk.Matches[rl.ID], Counted: err == nil}
 	})
 	if err == nil {
-		fp.Grid = newWeekGrid(wk)
+		fp.Grid = newWeekGrid(wk, m.ID)
 	}
 	return fp, nil
 }

@@ -57,6 +57,7 @@
 </select>
 {{- if eq .Field "title"}}
 <input type="text" name="cond-{{.I}}-value" aria-label="Text" value="{{.Value}}" placeholder="text" class="cond-text">
+<p class="hint cond-hint">Matches the title after your event details are filled in.</p>
 {{- else if eq .Field "length"}}
 <input type="number" name="cond-{{.I}}-value" aria-label="Amount" value="{{.Value}}" min="0" step="1" class="cond-amount">
 <select name="cond-{{.I}}-unit" aria-label="Unit">

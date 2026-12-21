@@ -42,7 +42,7 @@
 <div class="box-head">
 <div>
 <h2 id="events-h">Events in this feed</h2>
-<p class="hint">Select events, then hide or unhide them.</p>
+<p class="hint">Select events, then hide or unhide them. Select one event to add your details.</p>
 {{- with .LastSync}}
 <p class="hint last-sync">Last sync {{.}}</p>
 {{- end}}
@@ -63,7 +63,7 @@
 {{- if .Error}}
 <p class="form-error" role="alert">{{.Error}}</p>
 {{- else}}
-<form class="week" hx-post="/mappings/{{.ID}}/hides?week={{.Week}}" hx-target="#week" hx-swap="outerHTML">
+<form class="week" hx-post="/mappings/{{.ID}}/hides?week={{.Week}}" hx-target="#week" hx-swap="outerHTML" hx-on:change="this.dataset.one = this.querySelectorAll('input[name=event]:checked').length === 1" hx-on:reset="delete this.dataset.one">
 <div class="week-scroll">
 <div class="week-grid" style="--hours: {{.Grid.HourCount}}">
 <div class="wk wk-head">
@@ -100,12 +100,14 @@
 <button type="submit" class="primary" name="action" value="hide">Hide</button>
 <button type="submit" class="act-series" name="action" value="series">Hide whole series</button>
 <button type="submit" class="act-unhide" name="action" value="unhide">Unhide</button>
+<button type="button" class="act-details" hx-sync="this:drop" hx-get="/mappings/{{.ID}}/details?week={{.Week}}" hx-include="closest form" hx-target="body" hx-swap="beforeend">Details</button>
 <button type="reset">Clear</button>
 </div>
 <div class="legend">
 <span><span class="swatch is-shown"></span>Copied</span>
 <span><span class="swatch is-manual"></span>Hidden by you</span>
 <span><span class="swatch is-rule"></span>Hidden by a rule</span>
+<span><span class="details-mark"></span>Your details</span>
 </div>
 <label class="show-hidden"><input type="checkbox" id="show-hidden" checked hx-preserve="true" hx-on:change="if (!this.checked) this.form.querySelectorAll('.ev:not(.is-shown) input:checked').forEach(i => i.checked = false)"> Show hidden events</label>
 </div>
@@ -116,15 +118,21 @@
 
 {{define "week-event" -}}
 {{- if eq .Status "rule" -}}
-<div class="ev is-rule" title="Hidden by rule {{.Rule}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
+<button type="button" class="ev is-rule" title="Hidden by rule {{.Rule}}" hx-sync="this:drop" hx-get="{{.DetailsURL}}" hx-target="body" hx-swap="beforeend"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
 <span class="ev-title">{{.Title}}</span><span class="ev-time">{{.Rule}}</span>
-</div>
+{{- template "details-marker" .}}<span class="visually-hidden">, hidden by a rule, edit details</span>
+</button>
 {{- else -}}
 <label class="ev is-{{.Status}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
 <input type="checkbox" name="event" value="{{.Value}}" class="visually-hidden{{if .Recurring}} recurring{{end}}{{if eq .Status "manual"}} hidden-by-you{{end}}">
 <span class="ev-title">{{.Title}}</span>
 {{- if .Time}}<span class="ev-time">{{.Time}}</span>{{end}}
 {{- if eq .Status "manual"}}<span class="visually-hidden">, hidden by you</span>{{end}}
+{{- template "details-marker" .}}
 </label>
 {{- end -}}
+{{- end}}
+
+{{define "details-marker" -}}
+{{- if .Details}}<span class="details-mark" aria-hidden="true"></span><span class="visually-hidden">, with your details</span>{{end}}
 {{- end}}

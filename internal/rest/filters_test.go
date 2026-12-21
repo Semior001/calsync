@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/api/calendar/v3"
@@ -129,7 +130,8 @@ func TestServer_Filters(t *testing.T) {
 		assert.Contains(t, b, `value="lunch@test|" class="visually-hidden">`)
 		assert.Contains(t, b, `<span class="ev-time">12:30-13:30</span>`)
 		assert.Contains(t, b, `<label class="ev is-shown" style="grid-column: 4 / span 2; grid-row: 1">`)
-		assert.Contains(t, b, `<div class="ev is-rule" title="Hidden by rule Noise" style="--top: 6; --len: 1">`)
+		assert.Contains(t, b, `<button type="button" class="ev is-rule" title="Hidden by rule Noise" hx-sync="this:drop" `+
+			`hx-get="/mappings/`+m.ID+`/details?event=noise%40test%7C&amp;week=2026-12-14"`)
 		assert.NotContains(t, b, `value="noise@test|`, "rule-hidden events have no checkbox")
 		assert.Contains(t, b, `<input type="checkbox" id="show-hidden" checked hx-preserve="true"`)
 		assert.Contains(t, b, `hx-post="/mappings/`+m.ID+`/hides?week=2026-12-14"`)
@@ -478,7 +480,9 @@ func TestNewWeekGrid(t *testing.T) {
 		{UID: "b", Start: day(15), End: day(16), AllDay: true, Status: mirror.StatusShown},
 		{UID: "c", Start: day(16), End: day(22), AllDay: true, Status: mirror.StatusShown},
 		{UID: "d", Start: day(20), End: day(21), AllDay: true, Status: mirror.StatusShown},
-	}})
+		{UID: "a&b|c", Key: "2026-12-18", Start: day(18), End: day(19), AllDay: true, Status: mirror.StatusRule,
+			Details: true},
+	}}, "m1")
 
 	assert.Equal(t, 0, g.FirstHour, "events before 8 widen the grid")
 	assert.Equal(t, 24, g.HourCount, "an event past midnight runs to the end of the day")
@@ -491,7 +495,8 @@ func TestNewWeekGrid(t *testing.T) {
 	assert.Equal(t, 20, g.Days[6].Num)
 
 	require.Len(t, g.Days[0].Events, 1)
-	assert.Equal(t, weekEvent{Value: "before|", Time: "23:00-09:00", Status: mirror.StatusShown, Top: "0", Len: "9", Slots: 1},
+	assert.Equal(t, weekEvent{Value: "before|", Time: "23:00-09:00", Status: mirror.StatusShown, Top: "0", Len: "9", Slots: 1,
+		DetailsURL: "/mappings/m1/details?event=before%7C&week=2026-12-14"},
 		g.Days[0].Events[0], "an event from the week before starts at the top")
 	require.Len(t, g.Days[1].Events, 1)
 	assert.Equal(t, "6.5", g.Days[1].Events[0].Top)
@@ -520,11 +525,18 @@ func TestNewWeekGrid(t *testing.T) {
 		places[strings.TrimSuffix(ev.Value, "|")] = place{ev.Col, ev.Span, ev.Lane}
 	}
 	assert.Equal(t, map[string]place{
-		"a": {Col: 2, Span: 2, Lane: 1}, // from the week before
-		"b": {Col: 3, Span: 1, Lane: 2},
-		"c": {Col: 4, Span: 5, Lane: 1}, // past the week
-		"d": {Col: 8, Span: 1, Lane: 2},
+		"a":                {Col: 2, Span: 2, Lane: 1}, // from the week before
+		"b":                {Col: 3, Span: 1, Lane: 2},
+		"c":                {Col: 4, Span: 5, Lane: 1}, // past the week
+		"d":                {Col: 8, Span: 1, Lane: 2},
+		"a&b|c|2026-12-18": {Col: 6, Span: 1, Lane: 2},
 	}, places)
+
+	detailed, ok := lo.Find(g.AllDay, func(ev weekEvent) bool { return ev.Details })
+	require.True(t, ok)
+	assert.True(t, detailed.Recurring)
+	assert.Equal(t, "/mappings/m1/details?event=a%26b%7Cc%7C2026-12-18&week=2026-12-14", detailed.DetailsURL,
+		"the event is encoded into the query")
 }
 
 func TestFiltersTemplate(t *testing.T) {
@@ -539,12 +551,16 @@ func TestFiltersTemplate(t *testing.T) {
 	}
 	side := ev(mirror.StatusShown, "side|")
 	side.Slot, side.Slots = 1, 2
-	b := render(t, filtersPage{ID: "m1", Rules: []ruleRow{{ID: "r1", Name: "R", Enabled: true}},
+	ruled := ev(mirror.StatusRule, "r|")
+	ruled.DetailsURL = "/mappings/m1/details?event=r%7C&week=2026-12-14"
+	detailed := ev(mirror.StatusShown, "d|")
+	detailed.Details = true
+	b := render(t, filtersPage{ID: "m1", Week: "2026-12-14", Rules: []ruleRow{{ID: "r1", Name: "R", Enabled: true}},
 		Grid: weekGrid{Days: []weekDay{{Name: "Mon", Num: 14, Events: []weekEvent{
-			ev(mirror.StatusShown, "s|"), ev(mirror.StatusManual, "y|k"), ev(mirror.StatusRule, "r|"), side,
+			ev(mirror.StatusShown, "s|"), ev(mirror.StatusManual, "y|k"), ruled, side, detailed,
 		}}}}})
 
-	assert.Equal(t, 3, strings.Count(b, `name="event"`), "rule-hidden instance has no checkbox")
+	assert.Equal(t, 4, strings.Count(b, `name="event"`), "rule-hidden instance has no checkbox")
 	assert.Contains(t, b, `<label class="ev is-shown" style="--top: 1; --len: 1; --slot: 1; --slots: 2">`)
 	assert.Contains(t, b, `hx-swap="none" hx-on::response-error="this.checked = !this.checked"`,
 		"a failed toggle flips the box back")
@@ -552,7 +568,19 @@ func TestFiltersTemplate(t *testing.T) {
 		"the toggle keeps its state across the week swap")
 	assert.Contains(t, b, `.forEach(i => i.checked = false)`, "hiding hidden events unselects them")
 	assert.NotContains(t, b, `value="r|"`)
-	assert.Contains(t, b, `<div class="ev is-rule" title="Hidden by rule R" style="--top: 1; --len: 1">`)
+	assert.Contains(t, b, `<button type="button" class="ev is-rule" title="Hidden by rule R" hx-sync="this:drop" `+
+		`hx-get="/mappings/m1/details?event=r%7C&amp;week=2026-12-14" hx-target="body" hx-swap="beforeend" `+
+		`style="--top: 1; --len: 1">`, "a rule-hidden instance opens its details once")
+	assert.Contains(t, b, `<span class="visually-hidden">, hidden by a rule, edit details</span>`)
+	assert.Contains(t, b, `<button type="button" class="act-details" hx-sync="this:drop" hx-get="/mappings/m1/details?week=2026-12-14" `+
+		`hx-include="closest form" hx-target="body" hx-swap="beforeend">Details</button>`)
+	assert.Contains(t, b, `hx-on:change="this.dataset.one = this.querySelectorAll('input[name=event]:checked').length === 1"`,
+		"the details action shows for one selected event")
+	assert.Equal(t, 1, strings.Count(b, `<span class="details-mark" aria-hidden="true"></span>`),
+		"only the detailed event is marked")
+	assert.Contains(t, b, `value="d|" class="visually-hidden">
+<span class="ev-title">T</span><span class="ev-time">09:00-10:00</span>`+
+		`<span class="details-mark" aria-hidden="true"></span><span class="visually-hidden">, with your details</span>`)
 	assert.Contains(t, b, `<span class="visually-hidden">, hidden by you</span>`)
 	assert.NotContains(t, b, "ZgotmplZ", "styles pass the template escaper")
 
@@ -669,9 +697,10 @@ func TestServer_ConditionRow(t *testing.T) {
 
 	tests := map[string]struct {
 		field string
+		hint  bool // the details hint of a title condition
 		want  []string
 	}{
-		"title": {field: "title", want: []string{`<option value="title" selected>Title</option>`,
+		"title": {field: "title", hint: true, want: []string{`<option value="title" selected>Title</option>`,
 			`<option value="contains" selected>contains</option>`, `<option value="not_contains">does not contain</option>`,
 			`<input type="text" name="cond-3-value"`}},
 		"show": {field: "show", want: []string{`<option value="show" selected>Shown as</option>`,
@@ -683,7 +712,7 @@ func TestServer_ConditionRow(t *testing.T) {
 			`<option value="at_most">is at most</option>`, `<input type="number" name="cond-3-value" aria-label="Amount" value="1"`,
 			`<select name="cond-3-unit" aria-label="Unit">`, `<option value="h" selected>hours</option>`}},
 		"repeats": {field: "repeats", want: []string{`<option value="yes" selected>Yes</option>`, `<option value="no">No</option>`}},
-		"unknown": {field: "color", want: []string{`<option value="title" selected>Title</option>`}},
+		"unknown": {field: "color", hint: true, want: []string{`<option value="title" selected>Title</option>`}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -698,6 +727,11 @@ func TestServer_ConditionRow(t *testing.T) {
 				assert.Contains(t, b, w)
 			}
 			assert.NotContains(t, b, "add-condition", "no button without add")
+			if tt.hint {
+				assert.Contains(t, b, `<p class="hint cond-hint">Matches the title after your event details are filled in.</p>`)
+				return
+			}
+			assert.NotContains(t, b, "cond-hint", "the details hint is for the title only")
 		})
 	}
 
