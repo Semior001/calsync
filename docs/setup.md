@@ -131,7 +131,22 @@ runs at start, like every migration. No operator action is needed.
 - An invalid stored rule fails the sync of its mapping before the fetch.
   The row shows the error with the rule ID. Fix or delete the rule on the
   filters page.
-- The filters page fetches the feed live and caches it for 5 minutes.
+- The filters page shows the feed of the last sync, not a live fetch. The
+  "Last sync" line under the week heading gives its time, with the date
+  when it is not today. Press "Sync now" on the mapping row for a fresh
+  copy.
+- After a failed sync the filters page shows "Last sync failed" with the
+  error. The week can then show a newer feed than the "Last sync" time.
+
+## Upgrade to the feed cache
+
+Migration `0005` stores the feed body and the calendar time zone for the
+filters page. No operator action is needed.
+
+- It clears the stored `ETag` and `Last-Modified`, so the next sync fetches
+  every feed in full once. Nothing is imported again: the feed hash stays.
+- Until a mapping has synced once, its filters page fetches the feed live.
+- The database grows by one gzipped feed body per mapping.
 
 ## Updater entry
 

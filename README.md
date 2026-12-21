@@ -58,6 +58,10 @@ button counts its rules.
   "Hide" hides one occurrence, "Hide whole series" hides every occurrence,
   and "Unhide" brings them back. "Show hidden events" shows or hides the
   hidden ones in the view.
+- The week view shows the feed of the last sync. "Last sync" under the
+  heading gives its time, with the date when it is not today. "Sync now"
+  on the feed row gets a fresh copy. "Last sync failed" shows the error
+  when the last sync did not complete.
 - "Add rule" opens the rule builder. A rule hides every event that matches
   its conditions: title contains or does not contain a text, shown as free
   or busy, timed or all-day, length at least or at most, repeats or not.

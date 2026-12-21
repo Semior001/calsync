@@ -131,13 +131,20 @@ For each mapping:
    calendar time zone.
 3. Fetch the feed with the stored `ETag` and `Last-Modified`. A `304` ends
    the sync as a success. When the fingerprint differs from the stored one,
-   the fetch sends no validators.
-4. Parse the feed, then compare the hash of the parsed events with the
-   stored hash. Equal ends the sync as a success, unless the fingerprint
-   differs from the stored one.
+   the fetch sends no validators. When a `304` arrives and the stored feed
+   body hash differs from the stored hash, the sync drops the validators:
+   a failed sync stored a body the calendar does not hold, and the next
+   `200` stores the applied feed again.
+4. Parse the feed and hash the parsed events. When the feed has events, or
+   its hash equals the stored hash (an empty feed then already passed the
+   guard), and the hash differs from the hash of the stored feed body, store the
+   gzipped body (see "Week view and preview"). A failed write fails the
+   sync before any calendar change. Then compare the hash with the stored
+   hash. Equal ends the sync as a success, unless the fingerprint differs
+   from the stored one.
 5. List the tagged events. Zero parsed events while tagged events exist is
    an error (see "Empty feed"). The check uses the parsed feed before the
-   filters.
+   filters. An empty feed that passes the check stores its body here.
 6. Drop cancelled masters. Turn each cancelled override into an EXDATE of
    its master. Then apply the filters (see "Filters").
 7. Clear the stored `ETag`, `Last-Modified` and hash. Build the live set of
@@ -147,10 +154,11 @@ For each mapping:
    are skipped (see "Rejected events" for events Google refuses).
 10. Delete tagged events whose `iCalUID` is not the hashed UID of a feed
     event.
-11. Store `ETag`, `Last-Modified`, hash, filter fingerprint, sync time and
-    the note of skipped events, and clear `last_error`. A sync that ends at
-    step 3 or 4 keeps the stored note, since the applied feed is the same.
-    It still stores the fingerprint it computed.
+11. Store `ETag`, `Last-Modified`, hash, filter fingerprint, sync time,
+    calendar time zone and the note of skipped events, and clear
+    `last_error`. A sync that ends at step 3 or 4 keeps the stored note,
+    since the applied feed is the same. It still stores the fingerprint,
+    the sync time and the time zone it read.
 
 The note is kept in its own `note` column, apart from `last_error`. The
 row shows the error when there is one, else the note. A failed sync does
@@ -162,7 +170,8 @@ hash, so the next run retries. A sync stopped in steps 8 to 10 may leave the
 calendar half changed, for example a series deleted by the reset and not
 imported again. Step 7 already cleared `ETag`, `Last-Modified` and hash, so
 this also holds for a shutdown or a crash. The next run applies the feed in
-full, also when the feed comes back unchanged.
+full, also when the feed comes back unchanged. Step 7 does not touch the
+stored feed body: a body with the same hash is not written again.
 
 ## Rejected events
 
@@ -208,6 +217,12 @@ once. The first sync after it imports each event under its hashed UID, and
 step 10 deletes the copies with the feed UID. Clearing only the hash is not
 enough: a feed that answers `304` ends the sync at step 3, before the hash
 check.
+
+Migration `0005` clears `ETag` and `Last-Modified` of every mapping once and
+keeps the hash. Sync stores the feed body only after a `200`, so a feed with
+validators would answer `304` forever and never get a body. The next fetch
+after the migration is a `200`; its body is stored, and the equal hash ends
+the sync at step 4, so nothing is imported again.
 
 The filters are not in the hash, since they are not feed content.
 `filters_hash` stores the fingerprint of the filters the last successful
@@ -363,15 +378,42 @@ The rule builder previews an unsaved rule: "Hides N of M events in the next
 7 days". N counts the instances the rule matches, also when other filters
 hide them. M counts all instances.
 
-- The week view fetches the feed live, without validators. It caches the
-  parsed feed and the calendar time zone in memory for 5 minutes per
-  mapping. The cache has its own mutex. It guards only the map and is
-  never held during a fetch, so one slow feed does not block other pages.
-  Each insert drops expired entries, so an entry of a deleted mapping does
-  not live on.
+- The week view reads the feed body that sync stored, not the feed URL.
+  Sync fetches every feed on each tick anyway, so a live fetch, a token
+  refresh and a Google call on each page open would only add wait. The
+  store keeps one gzipped body per mapping in `feed_bodies`, with its
+  hash, and the calendar time zone in `mappings.calendar_tz`. Only sync
+  writes them.
+- The page then shows the feed of the last sync: at most one tick old, the
+  same as the Google copy. The page shows "Last sync" with the time of the
+  last successful sync, also of a `304` or an unchanged feed. "Sync now"
+  gets a fresh copy.
+- The body is stored before apply. After a failed apply the page can show
+  a newer feed than the "Last sync" time; a "Last sync failed" line under
+  it shows the error of the failed sync.
+- "Last sync" is in the stored calendar zone, also when the week fails to
+  load.
+- The parsed feed stays in memory, keyed by the stored hash and the stored
+  zone. Each page open reads only the mapping row and the body hash. A new
+  hash or zone parses the body again. An entry has no TTL: it stays until
+  the hash or zone changes, the mapping is deleted or the server restarts.
+  So each mapping opened in the filters page keeps its parsed feed in
+  memory, about the size of the raw feed. This is accepted for a few
+  users. A week read racing a delete can add the entry of the deleted
+  mapping again; it is never read and goes at restart.
+- No TTL option: a TTL only makes the first open after expiry slow again,
+  and the hash already tells when the entry is stale.
+- A mapping with no stored body (before its first sync, or a feed the
+  empty-feed guard rejected on its first sync) falls back to a live fetch without validators, cached for
+  5 minutes. Each insert drops expired live entries.
+- The time zone is the stored one. It is empty before the first successful
+  sync; then the week view asks Google on each cache miss, not on each
+  page.
+- The cache has its own mutex. It guards only the map and is never held
+  during a store read, a fetch or a parse, so one slow feed does not block
+  other pages.
 - The week view and the preview never take the sync mutex and never write
-  events. They read the calendar time zone from Google only. So a filters
-  page never waits behind a sync.
+  events or the store. So a filters page never waits behind a sync.
 - The current week of the week view is the Monday of today in the calendar
   zone; `Week` picks it when the page has no week param. The preview
   takes "today" as the UTC date: the web layer does not know the calendar
@@ -393,6 +435,12 @@ events exist is an error: "feed is empty, nothing deleted".
 A feed emptied on purpose stays in this state. The way out is to delete the
 mapping, which purges its events.
 
+An empty feed the guard rejects stores no body. The filters page keeps
+showing the previous body, as Google keeps the previous copies. An empty
+feed with no tagged copies (for example, rules hide every event) passes the
+guard and stores its body, so the page shows the empty feed Google ends up
+with.
+
 Two related parse rules keep a bad feed from deleting events:
 
 - A body that does not end with `END:VCALENDAR` is an error. A truncated
@@ -402,8 +450,10 @@ Two related parse rules keep a bad feed from deleting events:
 
 ## Delete a mapping
 
-Delete removes every event tagged with the mapping, then the mapping row. If
-the purge fails, the row stays and shows the error, so the user can retry.
+Delete removes every event tagged with the mapping, then the mapping row. The
+stored feed body, rules and hides cascade with the row, and the in-memory
+feed of the week view is dropped. If the purge fails, the row stays and
+shows the error, so the user can retry.
 When the calendar itself was deleted in Google, there is nothing to purge and
 the row is deleted.
 

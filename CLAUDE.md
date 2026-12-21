@@ -13,7 +13,9 @@ sync when behaviour, options or deployment change.
   HTTP server, runs them under one errgroup.
 - `internal/store` - SQLite (`modernc.org/sqlite`), embedded migrations in
   `migrations/*.sql`, version in `PRAGMA user_version`. A new migration is a
-  new numbered file; never edit an applied one.
+  new numbered file; never edit an applied one. `feed_bodies` holds the
+  gzipped feed body sync last fetched, with its `ics.Hash`, and
+  `mappings.calendar_tz` the calendar zone, for the week view.
 - `internal/ics` - feed fetch (conditional GET, size cap, URL-free errors)
   and parse into `ics.Event`, with TZID normalisation in `tz.go`.
   `ics.Hash` is the feed hash over parsed events. `ics.Expand` expands
@@ -68,8 +70,11 @@ sync when behaviour, options or deployment change.
   hidden. Sync imports its output and `Week` runs it, so the week view
   shows what sync imports. `Preview` only matches one unsaved rule.
 - The week view code (`events`, `Week`, `Preview`) never takes `Syncer.mu`
-  and never writes events. Its feed cache has its own mutex, never held
-  during a fetch.
+  and never writes events or the store. Only sync writes `feed_bodies` and
+  `calendar_tz`. The week view parses the stored body and caches it in
+  memory keyed by (feed hash, stored zone), with no TTL; a mapping with no
+  stored body falls back to a live fetch kept for `feedTTL`. The cache has
+  its own mutex, never held during a store read, fetch or parse.
 - A parse failure must fail the whole feed: skipping an event deletes its
   copy.
 - Do not add a field calsync does not import (`DTSTAMP`, attendees) to
