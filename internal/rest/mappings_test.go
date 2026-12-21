@@ -649,13 +649,16 @@ func TestRowTemplate(t *testing.T) {
 	tests := map[string]struct {
 		row          row
 		class, state string
+		tail         string // the end of the status cell, when state is not all of it
 	}{
-		"ok":         {row: row{}, class: "is-ok", state: "Synced"},
-		"pending":    {row: row{Pending: true, LastError: "old", Note: "n"}, class: "is-syncing", state: spinner + "Syncing..."},
-		"busy":       {row: row{Busy: true, Pending: true}, class: "is-busy", state: "busy, try again"},
-		"error":      {row: row{Error: "could not delete", Busy: true, Pending: true}, class: "is-error", state: "could not delete"},
-		"last error": {row: row{LastError: "fetch feed: status 500", Note: "n"}, class: "is-error", state: "fetch feed: status 500"},
-		"note":       {row: row{Note: "2 events skipped"}, class: "is-note", state: "2 events skipped"},
+		"ok":      {row: row{}, class: "is-ok", state: "Synced"},
+		"pending": {row: row{Pending: true, LastError: "old", Note: "n"}, class: "is-syncing", state: spinner + "Syncing..."},
+		"busy":    {row: row{Busy: true, Pending: true}, class: "is-busy", state: "busy, try again"},
+		"error": {row: row{Error: "could not delete", Busy: true, Pending: true}, class: "is-error", state: `Error<span class="error-info" tabindex="0" title="could not delete"><svg`,
+			tail: `<span class="visually-hidden">: could not delete</span></span></td>`},
+		"last error": {row: row{LastError: "fetch feed: status 500", Note: "n"}, class: "is-error", state: `Error<span class="error-info" tabindex="0" title="fetch feed: status 500"><svg`,
+			tail: `<span class="visually-hidden">: fetch feed: status 500</span></span></td>`},
+		"note": {row: row{Note: "2 events skipped"}, class: "is-note", state: "2 events skipped"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -664,7 +667,11 @@ func TestRowTemplate(t *testing.T) {
 			require.NoError(t, pages.ExecuteTemplate(&buf, "row", tt.row))
 			b := buf.String()
 			assert.Contains(t, b, `<tr id="mapping-m1" class="`+tt.class+`"`)
-			assert.Contains(t, b, `<td class="status">`+tt.state+`</td>`)
+			if tt.tail == "" {
+				tt.tail = `</td>`
+			}
+			assert.Contains(t, b, `<td class="status">`+tt.state)
+			assert.Contains(t, b, tt.tail)
 			assert.Contains(t, b, `aria-label="Delete feed"`)
 			// CSS draws the state from the tr class on these paths
 			assert.Contains(t, b, `<td class="connector" aria-hidden="true"><svg`)
