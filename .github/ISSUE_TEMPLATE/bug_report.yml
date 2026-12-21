@@ -1,0 +1,40 @@
+name: Bug report
+description: Something does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste a real ICS feed URL: it often contains a private token.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: |
+        For a feed problem, attach a small ICS file that shows it, with
+        private data removed.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown in the page footer, for example v0.1.0 or sha-1a2b3c4.
+    validations:
+      required: true
+  - type: input
+    id: feed
+    attributes:
+      label: Feed source
+      description: Who publishes the feed, for example Outlook, Google, a school system.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines from calsync.
+      render: text

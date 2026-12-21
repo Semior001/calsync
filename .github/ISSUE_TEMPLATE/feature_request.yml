@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest an idea for calsync.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you want to do and why calsync does not let you do it now.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How you would like calsync to solve it.
