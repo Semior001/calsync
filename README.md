@@ -68,6 +68,15 @@ button counts its rules.
   "all" or "any" sets how the conditions combine. The preview shows what
   the rule hides in the next 7 days.
 - The checkbox of a rule turns it on or off.
+- Select one event and press "Details" to add your own title, location and
+  description. "This occurrence" or "Whole series" sets where they apply.
+  The feed wins where it has real data: your title replaces only a generic
+  title such as "Busy", your location fills only an empty one, and your
+  description goes below the feed's. Clear every field and save to remove
+  the details. An event hidden by a rule is a button that opens its
+  details. The week view marks events with your details. Title rules match
+  the title after your details fill it in. A rule that hides a whole
+  series also hides an occurrence you titled.
 
 A save applies at once and starts a sync. "busy, try again" means the sync
 queue was full: the change applies on the next scheduled sync.
@@ -84,8 +93,12 @@ queue was full: the change applies on the next scheduled sync.
   calsync to remove them.
 - Hiding an event deletes its copy on the next sync. Unhiding it imports
   it again.
-- A change to the rules or hides of a feed imports the whole feed again
-  once. This brings back copies you deleted by hand in Google.
+- A change to the rules, hides or event details of a feed imports the
+  whole feed again once. This brings back copies you deleted by hand in
+  Google.
+- Event details change only the Google copy, never the feed. An
+  occurrence detail turns that occurrence into a separate exception in
+  Google.
 - An invalid rule stops the sync of its feed. The row then shows an error
   with the ID of the rule.
 

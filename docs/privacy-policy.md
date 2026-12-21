@@ -14,7 +14,8 @@ calsync keeps one SQLite database on the operator's server. It holds:
   calendar it fills, and the sync state (last sync time, last error, cache
   validators and a hash of the last feed's events);
 - for each feed: the filter rules you create (name and conditions, which
-  can hold title text) and the IDs and start times of the events you hide.
+  can hold title text), the IDs and start times of the events you hide,
+  and the titles, locations and descriptions you add to events.
 
 calsync does not store the events themselves. It reads them from the feed
 and writes them to your Google calendar on each sync. The filters page
@@ -53,7 +54,8 @@ and error messages.
 ## Deleting your data
 
 - Deleting a feed in calsync deletes the events calsync copied for it and
-  removes the feed, its rules and its hides from the database.
+  removes the feed, its rules, its hides and its event details from the
+  database.
 - To stop all access, revoke calsync at
   [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
   The stored refresh token then stops working.

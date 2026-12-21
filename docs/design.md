@@ -125,7 +125,8 @@ calsync apart from events it did not create:
 For each mapping:
 
 1. Reload the mapping. A mapping deleted meanwhile is skipped. Load its
-   rules and hides, validate the rules and compute the filter fingerprint.
+   rules, hides and event details, validate them and compute the filter
+   fingerprint.
    An invalid rule fails the sync here, before any Google call or fetch.
 2. Refresh the owner's access token, build a Calendar client and read the
    calendar time zone.
@@ -146,7 +147,8 @@ For each mapping:
    an error (see "Empty feed"). The check uses the parsed feed before the
    filters. An empty feed that passes the check stores its body here.
 6. Drop cancelled masters. Turn each cancelled override into an EXDATE of
-   its master. Then apply the filters (see "Filters").
+   its master. Then fill in the event details (see "Event details") and
+   apply the filters (see "Filters").
 7. Clear the stored `ETag`, `Last-Modified` and hash. Build the live set of
    (hashed UID, RECURRENCE-ID) pairs.
 8. Delete each series that lost an override (see "Override reset").
@@ -227,9 +229,9 @@ the sync at step 4, so nothing is imported again.
 The filters are not in the hash, since they are not feed content.
 `filters_hash` stores the fingerprint of the filters the last successful
 sync applied. When the current fingerprint differs, the sync fetches
-without validators and skips the hash check (see "Filters"). No rules and
-no hides give the fingerprint `''`, so a mapping without filters keeps its
-`304` and hash skips. The price of a filter change: the next sync imports
+without validators and skips the hash check (see "Filters"). No rules, no
+hides and no event details give the fingerprint `''`, so a mapping without
+filters keeps its `304` and hash skips. The price of a filter change: the next sync imports
 the whole feed again, hundreds of calls for a large feed. It also brings
 back events deleted by hand in Google.
 
@@ -263,6 +265,12 @@ rule. Re-importing the master keeps its existing exceptions, so the old
 override would stay. calsync deletes such a series, master and exceptions,
 and imports it again in the same sync.
 
+Event details follow the same rule. A new occurrence detail adds an
+exception: it is imported as an override with `originalStartTime`, and the
+master stays. When the user removes an occurrence detail, or its instance
+leaves the series, the tagged exception is no longer live. The override
+reset then deletes the series and imports it again without it.
+
 ## Filters
 
 A user can keep events of a feed out of its calendar. A hidden event is not
@@ -285,6 +293,10 @@ event removed from the feed. Each mapping has two kinds of filters:
 computes the fingerprint. It knows no time zones; keys are opaque strings
 there. Rules and hides are in `filter_rules` and `event_hides`. Both cascade
 when the mapping is deleted.
+
+Event details apply before the filters (see "Event details"). A title rule
+sees the title after the user's details fill it in. So a rule can hide a
+"Busy" event that the user titled "Lunch".
 
 ### Occurrence key
 
@@ -325,7 +337,11 @@ every event therefore still deletes the copies.
 ### Filter fingerprint
 
 The fingerprint is a sha256 over the match mode and conditions of each
-enabled rule and over each hide, in a fixed order. Rule names, IDs and
+enabled rule, over each hide and over each event detail, in a fixed order.
+A detail adds one line with its UID, key, title, description and location,
+each quoted. A set with no details gives the same fingerprint as before
+details existed, so those mappings do not import again after the upgrade.
+No rules, no hides and no details give `''`. Rule names, IDs and
 disabled rules are left out: a rename or a toggle of a rule that is
 already off changes nothing in Google. It must not cost a full re-import.
 
@@ -365,7 +381,10 @@ no mapping and does nothing.
 
 The filters page shows one week of the feed. Each occurrence has a status:
 `shown`, `manual` (hidden by the user) or `rule` (with the rule name).
-Occurrences hidden by a rule cannot be selected. `Week` expands the feed
+Occurrences hidden by a rule cannot be selected. Each of them is a button
+that opens the details form instead. Otherwise a user who titles an event
+"Lunch" and has a rule "title contains lunch" could no longer edit or
+remove that detail. `Week` expands the feed
 without the EXDATEs that occurrence hides added, so a hidden occurrence
 still shows with "Show hidden events" on and can be unhidden. Each rule
 shows how many occurrences of the week it matches, enabled or not, also
@@ -423,8 +442,93 @@ hide them. M counts all instances.
   from.
 - Timed events that overlap in a day share its width side by side, so
   each can be selected.
+- `Week` and `Preview` fill in the event details on a copy of the cached
+  feed before they expand it and match rules, as sync does. The week view
+  shows the title after the details and marks each occurrence with a
+  series or occurrence detail ("Your details" in the legend).
+- The details modal takes the feed event from `DetailedEvent`, which
+  reads the same cached feed as `Week`. So the feed values in the form
+  match the week view. It runs `withDetails` with the form's detail in
+  place of the stored one of its scope, so the Google preview merges as
+  sync does.
 - The week view does not validate the rules. An invalid condition never
   matches, and a failed page would block the fix of the rule.
+
+## Event details
+
+Corporate feeds are often busy-only: Outlook publishes `SUMMARY:Busy` and
+no description or location. A user can attach a title, a location and a
+description to a feed event. calsync imports them into the Google copy.
+
+- A detail is keyed like a hide: (UID, key) per mapping, in the
+  `event_details` table, cascading on mapping delete. The key `''` is the
+  whole series or a single event. Otherwise it is the occurrence key.
+- The feed wins where it has real data:
+  - title: the user title replaces the feed title only when that is
+    generic. Generic titles, trimmed and case-insensitive: empty, `busy`,
+    `tentative`, `free`, `out of office`, `working elsewhere`;
+  - location: the user location fills only an empty feed location;
+  - description: the user description goes below the feed description,
+    after a blank line. With no feed description it is the whole text.
+- Merge order: the non-empty fields of the occurrence detail replace the
+  series fields (`Detail.Over`). The result is applied once to the raw
+  feed event (`Detail.Apply`). Applying the series detail first would make
+  the feed title non-generic and append the description twice.
+- `mirror.withDetails` runs in sync, `Week` and `Preview` before
+  `filterEvents` and rule matching. It returns new slices and never writes
+  its input, since the week view passes its cached feed.
+- An occurrence detail with no override in the feed synthesizes one from
+  the first raw master of the UID, the one `filterEvents` keeps:
+  - the master alone is expanded over one day around the key, so its
+    EXDATEs remove the instance. The instance is the one whose
+    `gcal.OriginalStart` equals the key;
+  - `RECURRENCE-ID` and start take the original start of the instance, so
+    the form of the master's DTSTART (TZID, floating or date) is kept;
+  - the end keeps the instance length, also for an RDATE PERIOD; an
+    all-day instance keeps its number of days;
+  - every other field comes from the master, without RRULE and EXDATE.
+- An occurrence detail is ignored on a master without RRULE or RDATE, for
+  a key that is neither a date nor RFC 3339, and for a key that is not an
+  instance of the series (an EXDATE, or a stale key).
+- An `ics.Expand` error (a bad RRULE) skips the detail. `withDetails`
+  returns the joined errors with UID and key; sync logs them once with
+  the mapping ID, `Week` and `Preview` drop them. One detail must not fail
+  the sync; Google rejects such an event anyway (see "Rejected events").
+- An occurrence detail does not bring back an occurrence of a series a
+  rule hides. `filterEvents` hides a master with all its overrides, and a
+  synthesized override is one of them. The week view shows such an
+  occurrence as hidden by the rule, with the user's title. Keeping the
+  series with only the matching instances as EXDATEs would change
+  `filterEvents`; it waits for a user who needs it.
+- The save handler rejects a key `FeedEvent` does not resolve: a stale
+  week view or a crafted form would otherwise store a detail no view can
+  open. A feed that cannot be loaded does not block the save. A detail
+  whose instance later leaves the series stays stored and in the
+  fingerprint, does nothing and is not shown; deleting the mapping
+  removes it.
+- The marker ("Your details") means a detail is stored for the
+  occurrence, not that it changed a field: the feed may win over every
+  field.
+- An occurrence hide wins over an occurrence detail: the hidden instance is
+  not imported.
+- Details are in the filter fingerprint, so a save imports the feed again
+  without touching the feed state. `ics.Event` and `ics.Hash` do not
+  change.
+- Limits, in runes after trimming spaces: title 1024, location 1024,
+  description 8192. Title and location are one line. A detail with every
+  field empty is invalid; the form deletes the detail instead. The form
+  turns CRLF line breaks of the description into LF.
+- The limits are calsync's, not Google's: Google's limit on the event
+  description is not verified here. The feed description plus the user
+  description can be longer than 8192 runes. If Google rejects the merged
+  event, sync counts it as rejected (see "Rejected events"); for a master
+  this drops the whole series.
+- Patching the Google copy after import was rejected. Each re-import
+  replaces the copy by `Target.ICalUID`, so a patch would be lost and
+  would need its own state.
+- Deferred: a per-mapping toggle "my details win over the feed". It would
+  be one column and one branch in `Detail.Apply`. It waits for a feed
+  that publishes real data the user wants to override.
 
 ## Empty feed
 
@@ -451,7 +555,7 @@ Two related parse rules keep a bad feed from deleting events:
 ## Delete a mapping
 
 Delete removes every event tagged with the mapping, then the mapping row. The
-stored feed body, rules and hides cascade with the row, and the in-memory
+stored feed body, rules, hides and details cascade with the row, and the in-memory
 feed of the week view is dropped. If the purge fails, the row stays and
 shows the error, so the user can retry.
 When the calendar itself was deleted in Google, there is nothing to purge and

@@ -148,6 +148,47 @@ filters page. No operator action is needed.
 - Until a mapping has synced once, its filters page fetches the feed live.
 - The database grows by one gzipped feed body per mapping.
 
+## Event details
+
+The `0006_details.sql` migration adds the `event_details` table. It runs
+at start; no operator action is needed. Mappings without details do not
+import again.
+
+- A rollback to the previous version keeps the table but ignores it. Each
+  mapping with details imports once without them. An upgrade again
+  imports it once more with them.
+
+To add details to an event:
+
+1. Open the filters page of the mapping.
+2. Select one event in the week view and press "Details". An event hidden
+   by a rule is a button of its own; press it.
+3. Pick "This occurrence" or "Whole series". A single event has only the
+   series.
+4. Fill in the title, location or description and press "Save". The form
+   shows the feed values and the event as Google will get it.
+
+- The feed wins where it has real data. The title replaces only a generic
+  feed title such as "Busy". The location fills only an empty one. The
+  description goes below the feed's.
+- Occurrence fields win over series fields.
+- To remove details, clear every field and press "Save".
+- "Details" on an occurrence opens "Whole series" when only the series
+  has details.
+- A save of an event or occurrence that is no longer in the feed shows
+  "This event is no longer in the feed." and stores nothing. A detail
+  whose occurrence leaves the feed later stays stored but does nothing;
+  it is not shown and cannot be opened. Delete the mapping to remove it.
+- Details apply before the filters. A title rule matches the title after
+  your details, so a rule can hide an event you titled.
+- A rule that hides a series also hides its occurrences, even one whose
+  occurrence detail gives it a title the rule does not match. To keep that
+  occurrence, give the whole series a title the rule does not match, or
+  hide the other occurrences one by one.
+- A save imports the whole feed of the mapping once, like a filter change.
+- The week view marks events with details ("Your details" in the legend),
+  also when the feed's values win over every field.
+
 ## Updater entry
 
 The `images` workflow builds every push to `main` and then calls

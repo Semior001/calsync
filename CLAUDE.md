@@ -32,16 +32,20 @@ sync when behaviour, options or deployment change.
   and matched by the hash. Only the UID guard looks up the feed UID.
 - `internal/mirror` - the sync logic: `Syncer.Run` loop, `Trigger` (with
   a rerun mark for a trigger during the mapping's own sync), `SyncMapping`,
-  `Delete`, and the filters: `filterEvents` (`filter.go`), `Week` and
-  `Preview` (`events.go`). Sync semantics live here, not in `rest`.
+  `Delete`, and the filters: `filterEvents` (`filter.go`), `Week`,
+  `Preview`, `FeedEvent` and `DetailedEvent` (`events.go`). `withDetails` (`details.go`)
+  fills in the user's event details and synthesizes an override for an
+  occurrence detail. Sync semantics live here, not in `rest`.
   `Config.newCalendar` is the one place that builds a Calendar client,
   with `Config.Limiter`; `Syncer.Calendar` loads the user and calls it.
-- `internal/filter` - rules (`Rule`, `Condition`), hides (`Hide`) and
-  `Set` with `Validate` and `Fingerprint`. Pure evaluation over one
-  `ics.Event`, no time zones. Stored in `filter_rules` and `event_hides`.
+- `internal/filter` - rules (`Rule`, `Condition`), hides (`Hide`), event
+  details (`Detail` with `Over`, `Apply` and `Validate`) and `Set` with
+  `Validate` and `Fingerprint`. Pure evaluation over one `ics.Event`, no
+  time zones. Stored in `filter_rules`, `event_hides` and `event_details`.
 - `internal/rest` - web UI (Go templates, vendored htmx and Geist font in
   `web/`), Google sign-in, session and CSRF, mapping handlers, and the
-  filters page and hides (`filters.go`, `filters.html`), the week grid
+  filters page and hides (`filters.go`, `filters.html`), the event
+  details modal (`details.go`, `details.html`), the week grid
   layout (`week.go`) and the rule builder (`rules.go`, `rule.html`). Rule
   builder inputs are indexed `cond-N-field/op/value/unit` (`condName`);
   a successful save answers `HX-Redirect`,
@@ -69,9 +73,14 @@ sync when behaviour, options or deployment change.
 - `mirror.filterEvents` is the only place that decides which events are
   hidden. Sync imports its output and `Week` runs it, so the week view
   shows what sync imports. `Preview` only matches one unsaved rule.
-- The week view code (`events`, `Week`, `Preview`) never takes `Syncer.mu`
-  and never writes events or the store. Only sync writes `feed_bodies` and
-  `calendar_tz`. The week view parses the stored body and caches it in
+- Event details apply before `filterEvents` in sync, `Week` and `Preview`,
+  all through `mirror.withDetails`, so title rules see the user title.
+  Merge with `occ.Over(series)`, then call `Apply` once on the raw feed
+  event; never `Apply` twice (`docs/design.md`, "Event details").
+- The week view code (`events`, `Week`, `Preview`, `FeedEvent`,
+  `DetailedEvent`) never takes `Syncer.mu` and never writes events or
+  the store. Only sync writes
+  `feed_bodies` and `calendar_tz`. The week view parses the stored body and caches it in
   memory keyed by (feed hash, stored zone), with no TTL; a mapping with no
   stored body falls back to a live fetch kept for `feedTTL`. The cache has
   its own mutex, never held during a store read, fetch or parse.
