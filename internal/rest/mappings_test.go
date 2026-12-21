@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -37,6 +38,24 @@ func (e *env) req(t *testing.T, method, target, email string, form url.Values) *
 	if method != http.MethodGet {
 		r.Header.Set(csrfHeader, e.srv.csrfToken(session{Nonce: "nonce"}))
 	}
+	return r
+}
+
+// upload makes a multipart request signed in as email, with the CSRF
+// header and content as the "file" field.
+func (e *env) upload(t *testing.T, target, email string, content []byte) *http.Request {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", "filters.json")
+	require.NoError(t, err)
+	_, err = fw.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+	r := httptest.NewRequest(http.MethodPost, target, &buf)
+	r.Header.Set("Content-Type", mw.FormDataContentType())
+	r.AddCookie(&http.Cookie{Name: sessionCookie, Value: e.sessionValue(t, email)})
+	r.Header.Set(csrfHeader, e.srv.csrfToken(session{Nonce: "nonce"}))
 	return r
 }
 

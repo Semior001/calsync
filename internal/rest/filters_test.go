@@ -115,6 +115,12 @@ func TestServer_Filters(t *testing.T) {
 		assert.Equal(t, 2, strings.Count(b, "Matches 1 event this week"), "the disabled rule is counted too")
 		assert.Contains(t, b, `href="/mappings/`+m.ID+`/rules/`+free.ID+`">Edit</a>`)
 
+		// export and import
+		assert.Contains(t, b, `<a class="button" href="/mappings/`+m.ID+`/filters/export" download>`)
+		assert.Contains(t, b, `<form class="import-form" hx-post="/mappings/`+m.ID+`/filters/import" hx-encoding="multipart/form-data" hx-target="#import-error" hx-swap="outerHTML" hx-indicator="find button[type=submit]">`)
+		assert.Contains(t, b, `<input type="file" id="import-file" name="file" accept=".json,application/json" required>`)
+		assert.Contains(t, b, `<div id="import-error"></div>`)
+
 		// navigation
 		assert.Contains(t, b, `<span class="week-label">14 - 20 Dec 2026</span>`)
 		assert.Contains(t, b, `href="/mappings/`+m.ID+`/filters?week=2026-12-07" aria-label="Previous week"`)

@@ -74,6 +74,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /mappings", s.requireUser(s.createMapping))
 	mux.HandleFunc("GET /mappings/{id}", s.requireUser(s.getMapping))
 	mux.HandleFunc("GET /mappings/{id}/filters", s.requireUser(s.filters))
+	mux.HandleFunc("GET /mappings/{id}/filters/export", s.requireUser(s.exportFilters))
+	// the cap comes before requireUser, whose CSRF fallback parses the body
+	mux.HandleFunc("POST /mappings/{id}/filters/import", limitBody(maxImportBytes, s.requireUser(s.importFilters)))
 	mux.HandleFunc("POST /mappings/{id}/hides", s.requireUser(s.hides))
 	mux.HandleFunc("GET /mappings/{id}/details", s.requireUser(s.detailsModal))
 	mux.HandleFunc("POST /mappings/{id}/details", s.requireUser(s.saveDetails))
@@ -100,4 +103,12 @@ func frameDeny(next http.Handler) http.Handler {
 		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// limitBody caps the request body of next at n bytes.
+func limitBody(n int64, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, n)
+		next(w, r)
+	}
 }

@@ -129,6 +129,16 @@ const (
 // condName is the form name of a part of condition i: "cond-0-field".
 func condName(i int, part string) string { return condPrefix + strconv.Itoa(i) + "-" + part }
 
+// maxMinutes caps a length condition at 10 years, far below an int
+// overflow of an amount times its unit.
+const maxMinutes = 10 * 366 * ics.MinutesADay
+
+// messages of a rule that cannot be saved, shared by the form and import
+const (
+	msgNoName     = "Enter a name for the rule."
+	msgLongLength = "Enter a length of at most 10 years."
+)
+
 // defaultLength is the value a new length condition starts with: an hour.
 const defaultLength = "60"
 
@@ -330,7 +340,7 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, m store.Mappin
 	}
 	rl, msg := parseRule(r.PostForm)
 	if rl.Name == "" {
-		msg = "Enter a name for the rule."
+		msg = msgNoName
 	}
 	if msg != "" {
 		s.render(w, r, http.StatusOK, "rule-error", msg)
@@ -347,7 +357,7 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request, m store.Mappin
 		s.internalError(w, r, "save rule", err)
 		return
 	}
-	s.toFilters(w, m)
+	s.toFilters(w, m, 0)
 }
 
 // deleteRule deletes a rule of the mapping and sends the browser to the
@@ -366,7 +376,7 @@ func (s *Server) deleteRule(w http.ResponseWriter, r *http.Request, sess session
 		s.internalError(w, r, "delete rule", err)
 		return
 	}
-	s.toFilters(w, m)
+	s.toFilters(w, m, 0)
 }
 
 // ruleEnabled turns a rule on or off by the "enabled" checkbox of the
@@ -391,11 +401,19 @@ func (s *Server) ruleEnabled(w http.ResponseWriter, r *http.Request, sess sessio
 }
 
 // toFilters triggers a sync of m and has htmx load its filters page,
-// which tells when the sync queue was full.
-func (s *Server) toFilters(w http.ResponseWriter, m store.Mapping) {
+// which tells when the sync queue was full and how many imported details
+// were left out.
+func (s *Server) toFilters(w http.ResponseWriter, m store.Mapping, skipped int) {
 	target := "/mappings/" + m.ID + "/filters"
+	q := url.Values{}
+	if skipped > 0 {
+		q.Set("skipped", strconv.Itoa(skipped))
+	}
 	if !s.Syncer.Trigger(m.ID) {
-		target += "?busy=1"
+		q.Set("busy", "1")
+	}
+	if len(q) > 0 {
+		target += "?" + q.Encode()
 	}
 	w.Header().Set("HX-Redirect", target)
 	w.WriteHeader(http.StatusOK)
@@ -422,21 +440,15 @@ func parseRule(form url.Values) (rl filter.Rule, msg string) {
 	for _, i := range idx {
 		get := func(part string) string { return form.Get(condName(i, part)) }
 		c := filter.Condition{Field: filter.Field(get(condField)), Op: filter.Op(get(condOp)), Value: get(condValue)}
-		switch c.Field {
-		case filter.FieldTitle:
-			if strings.TrimSpace(c.Value) == "" && msg == "" {
-				msg = "Enter the text of the title condition."
-			}
-		case filter.FieldLength:
+		if c.Field == filter.FieldLength {
 			amount, err := strconv.Atoi(strings.TrimSpace(c.Value))
 			unit, ok := lo.Find(lengthUnits, func(u lengthUnit) bool { return u.value == get(condUnit) })
-			// a cap far below an int overflow of amount * unit.minutes
-			const maxMinutes = 10 * 366 * ics.MinutesADay
+			// before the multiplication, so amount * unit.minutes cannot overflow
 			switch {
 			case err != nil || amount < 0 || !ok:
 				msg = cmp.Or(msg, "Enter the length as a whole number of minutes, hours or days.")
 			case amount > maxMinutes/unit.minutes:
-				msg = cmp.Or(msg, "Enter a length of at most 10 years.")
+				msg = cmp.Or(msg, msgLongLength)
 			default:
 				c.Value = strconv.Itoa(amount * unit.minutes)
 			}
@@ -447,13 +459,36 @@ func parseRule(form url.Values) (rl filter.Rule, msg string) {
 	if msg != "" {
 		return rl, msg
 	}
+	return checkRule(rl)
+}
+
+// checkRule trims the name of the built rule in and returns it with why
+// it cannot be saved: an empty title text, a length over maxMinutes or a
+// rule that does not validate. The name is not required here, since the
+// preview runs without one; savers check it against msgNoName.
+func checkRule(in filter.Rule) (rl filter.Rule, msg string) {
+	rl = in
+	rl.Name = strings.TrimSpace(rl.Name)
+	for _, c := range rl.Conditions {
+		switch c.Field {
+		case filter.FieldTitle:
+			if strings.TrimSpace(c.Value) == "" {
+				return rl, "Enter the text of the title condition."
+			}
+		case filter.FieldLength:
+			// a value that is not a number is left to Validate
+			if mins, err := strconv.Atoi(c.Value); err == nil && mins > maxMinutes {
+				return rl, msgLongLength
+			}
+		}
+	}
 	switch err := rl.Validate(); {
 	case errors.Is(err, filter.ErrNoCondition):
-		msg = "Add a condition."
+		return rl, "Add a condition."
 	case err != nil:
-		msg = "Check the conditions: " + err.Error()
+		return rl, "Check the conditions: " + err.Error()
 	}
-	return rl, msg
+	return rl, ""
 }
 
 // defaultCondition is the condition a row starts with when its field is

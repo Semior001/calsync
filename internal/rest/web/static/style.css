@@ -312,6 +312,13 @@ main.message { justify-content: center; align-items: center; }
 .filters-title .host { color: var(--muted); }
 .filters-title svg { stroke: var(--muted); }
 .filters-head .lead { margin: 0; max-width: 70ch; }
+.filters-transfer, .import-form { display: flex; align-items: center; flex-wrap: wrap; }
+.filters-transfer { gap: 12px; }
+.import-form { gap: 8px; }
+.filters-transfer .button, .import-form button { height: var(--control-row); padding: 0 12px; }
+.import-form input[type=file] { font-size: 14px; color: var(--muted); }
+#import-error { flex-basis: 100%; }
+#import-error:empty { display: none; }
 
 .box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-panel); overflow: hidden; }
 .box-head { padding: 16px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }

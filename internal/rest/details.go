@@ -112,12 +112,10 @@ func (s *Server) saveDetails(w http.ResponseWriter, r *http.Request, sess sessio
 		Event:     r.PostForm.Get("event"),
 		Scope:     scope,
 		Recurring: h.Key != "",
-		Summary:   strings.TrimSpace(r.PostForm.Get("summary")),
-		Location:  strings.TrimSpace(r.PostForm.Get("location")),
-		// browsers send textarea newlines as CRLF; Apply joins with LF
-		Description: strings.TrimSpace(strings.ReplaceAll(r.PostForm.Get("description"), "\r\n", "\n")),
 	}
-	d := filter.Detail{UID: h.UID, Key: f.key(h), Summary: f.Summary, Location: f.Location, Description: f.Description}
+	d := normalDetail(filter.Detail{UID: h.UID, Key: f.key(h), Summary: r.PostForm.Get("summary"),
+		Location: r.PostForm.Get("location"), Description: r.PostForm.Get("description")})
+	f.Summary, f.Location, f.Description = d.Summary, d.Location, d.Description
 
 	if d.Empty() {
 		err := s.Store.DeleteDetail(ctx, m.ID, d)
@@ -148,13 +146,29 @@ func (s *Server) saveDetails(w http.ResponseWriter, r *http.Request, sess sessio
 	s.detailsSaved(w, r, m, true)
 }
 
+// normalDetail returns d with its fields trimmed and CRLF turned to LF,
+// as the details form and import store it.
+func normalDetail(d filter.Detail) filter.Detail {
+	d.Summary = strings.TrimSpace(d.Summary)
+	d.Location = strings.TrimSpace(d.Location)
+	// browsers send textarea newlines as CRLF; Apply joins with LF
+	d.Description = strings.TrimSpace(strings.ReplaceAll(d.Description, "\r\n", "\n"))
+	return d
+}
+
+// msgCheck asks to check the detail field that err of filter.Detail.Validate
+// names.
+func msgCheck(err error) string {
+	return "Check the " + err.Error() + "."
+}
+
 // detailError returns why detail d of mapping id cannot be saved, empty
 // when it can. A stale week view or a crafted form may name an occurrence
 // sync never builds: such a detail would stay stored with no way to open
 // it.
 func (s *Server) detailError(ctx context.Context, id string, d filter.Detail) string {
 	if err := d.Validate(); err != nil {
-		return "Check the " + err.Error() + "."
+		return msgCheck(err)
 	}
 	_, ok, err := s.Syncer.FeedEvent(ctx, id, d.UID, d.Key)
 	switch {

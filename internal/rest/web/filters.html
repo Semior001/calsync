@@ -9,6 +9,15 @@
 <span>{{.CalendarName}}</span>
 </div>
 <p class="lead">Hidden events are not copied to Google. calsync removes copies it already made and brings them back when you unhide them.</p>
+<div class="filters-transfer">
+<a class="button" href="/mappings/{{.ID}}/filters/export" download>Export rules and details</a>
+<form class="import-form" hx-post="/mappings/{{.ID}}/filters/import" hx-encoding="multipart/form-data" hx-target="#import-error" hx-swap="outerHTML" hx-indicator="find button[type=submit]">
+<label for="import-file" class="visually-hidden">Filters file</label>
+<input type="file" id="import-file" name="file" accept=".json,application/json" required>
+<button type="submit"><span class="spinner" aria-hidden="true"></span>Import</button>
+</form>
+{{template "import-error" ""}}
+</div>
 </div>
 
 <section class="box" aria-labelledby="rules-h">
@@ -51,6 +60,9 @@
 {{- end}}
 {{- if .Busy}}
 <p class="hint" role="status">busy, try again</p>
+{{- end}}
+{{- with .Skipped}}
+<p class="hint" role="status">Import left out {{.}} {{if eq . 1}}detail{{else}}details{{end}}: {{if eq . 1}}its event is{{else}}their events are{{end}} not in this feed.</p>
 {{- end}}
 </div>
 <nav class="week-nav" aria-label="Week">
@@ -135,4 +147,8 @@
 
 {{define "details-marker" -}}
 {{- if .Details}}<span class="details-mark" aria-hidden="true"></span><span class="visually-hidden">, with your details</span>{{end}}
+{{- end}}
+
+{{define "import-error" -}}
+<div id="import-error">{{if .}}<p class="form-error" role="alert">{{.}}</p>{{end}}</div>
 {{- end}}

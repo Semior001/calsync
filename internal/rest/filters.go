@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ type filtersPage struct {
 	SyncError              string // failure of the last sync, empty after a successful one
 	Error                  string // why the week could not be loaded
 	Busy                   bool   // the sync queue was full after a hide
+	Skipped                int    // imported details left out, their events not in the feed
 	Grid                   weekGrid
 }
 
@@ -58,6 +60,10 @@ func (s *Server) filters(w http.ResponseWriter, r *http.Request, sess session) {
 	}
 	// a rule save sends the browser here with busy=1 when the queue was full
 	fp.Busy = r.URL.Query().Get("busy") == "1"
+	// an import sends the number of details it left out
+	if n, err := strconv.Atoi(r.URL.Query().Get("skipped")); err == nil && n > 0 {
+		fp.Skipped = n
+	}
 	s.render(w, r, http.StatusOK, "layout", page{
 		User: sess.Email, CSRF: s.csrfToken(sess), Version: s.Version, Filters: &fp,
 	})
