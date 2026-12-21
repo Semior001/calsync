@@ -27,6 +27,9 @@ type weekGrid struct {
 	Hours     []hourMark
 	FirstHour int
 	HourCount int // hours the timed area shows
+	// the timed area with hidden events off: hours cut from its top, and
+	// the hours left
+	ShownSkip, ShownHours int
 }
 
 type weekDay struct {
@@ -38,7 +41,8 @@ type weekDay struct {
 
 type hourMark struct {
 	Label string
-	At    int // hours from the top of the grid
+	At    int  // hours from the top of the grid
+	Extra bool // only hidden events need this hour
 }
 
 // weekEvent is one occurrence in the grid.
@@ -55,10 +59,13 @@ type weekEvent struct {
 	// among the overlapping events of its day, of Slots
 	Top, Len    string
 	Slot, Slots int
-	Short       bool // title and time on one line, see shortLen
+	// the same among the shown events only, for "Show hidden events" off
+	ShownSlot, ShownSlots int
+	Short                 bool // title and time on one line, see shortLen
 	// all-day: grid column (the labels are column 1, so Monday is 2),
 	// days covered and lane
 	Col, Span, Lane int
+	ShownLane       int // lane among the shown events only
 }
 
 // weekLabel names the week from monday: "21 - 27 Dec 2026",
@@ -78,8 +85,9 @@ func weekLabel(monday time.Time) string {
 // newWeekGrid lays out the occurrences of wk: all-day ones in lanes across
 // the days they cover, timed ones in the column of the day they start,
 // cut at midnight, side by side when they overlap. The hours shown cover
-// gridFirstHour to gridLastHour and every timed event. id is the mapping
-// of the details URLs.
+// gridFirstHour to gridLastHour and every timed event. Shown events also
+// get a layout without the hidden ones: the page toggles between the two in
+// CSS. id is the mapping of the details URLs.
 func newWeekGrid(wk mirror.Week, id string) weekGrid {
 	g := weekGrid{Days: make([]weekDay, 7)}
 	dayStarts := make([]time.Time, 8)
@@ -93,8 +101,12 @@ func newWeekGrid(wk mirror.Week, id string) weekGrid {
 	}
 	minutes := func(t time.Time) int { return t.Hour()*60 + t.Minute() }
 
-	var timedEvents []timedEvent
+	var (
+		allDay      []*weekEvent
+		timedEvents []*timedEvent
+	)
 	first, last := gridFirstHour*60, gridLastHour*60
+	shownFirst, shownLast := first, last
 	for _, o := range wk.Occurrences {
 		ev := weekEvent{Value: o.UID + "|" + o.Key, Title: o.Title, Status: o.Status, Rule: o.Rule,
 			Recurring: o.Key != "", Details: o.Details}
@@ -103,7 +115,7 @@ func newWeekGrid(wk mirror.Week, id string) weekGrid {
 		if o.AllDay {
 			col := max(ics.DaysBetween(wk.From, o.Start), 0)
 			ev.Col, ev.Span = col+2, max(min(ics.DaysBetween(wk.From, o.End), 7)-col, 1)
-			g.AllDay = append(g.AllDay, ev)
+			allDay = append(allDay, &ev)
 			continue
 		}
 
@@ -121,12 +133,29 @@ func newWeekGrid(wk mirror.Week, id string) weekGrid {
 		}
 		ev.Time = o.Start.Format("15:04") + "-" + o.End.Format("15:04")
 		first, last = min(first, from/60*60), max(last, (to+59)/60*60)
-		timedEvents = append(timedEvents, timedEvent{day: day, from: from, to: to, ev: ev})
+		if o.Status == mirror.StatusShown {
+			shownFirst, shownLast = min(shownFirst, from/60*60), max(shownLast, (to+59)/60*60)
+		}
+		timedEvents = append(timedEvents, &timedEvent{day: day, from: from, to: to, ev: ev})
 	}
-	packLanes(g.AllDay)
+
+	shownAllDay := lo.Filter(allDay, func(ev *weekEvent, _ int) bool { return ev.Status == mirror.StatusShown })
+	packLanes(shownAllDay)
+	for _, ev := range shownAllDay {
+		ev.ShownLane = ev.Lane
+	}
+	packLanes(allDay)
+	g.AllDay = lo.FromSlicePtr(allDay)
+
+	shownTimed := lo.Filter(timedEvents, func(t *timedEvent, _ int) bool { return t.ev.Status == mirror.StatusShown })
+	packSlots(shownTimed)
+	for _, t := range shownTimed {
+		t.ev.ShownSlot, t.ev.ShownSlots = t.ev.Slot, t.ev.Slots
+	}
 	packSlots(timedEvents)
 
 	g.FirstHour, g.HourCount = first/60, (last-first)/60
+	g.ShownSkip, g.ShownHours = (shownFirst-first)/60, (shownLast-shownFirst)/60
 	hours := func(mins int) string { return strconv.FormatFloat(float64(mins)/60, 'f', -1, 64) }
 	for _, t := range timedEvents {
 		t.ev.Top, t.ev.Len = hours(t.from-first), hours(t.to-t.from)
@@ -137,7 +166,8 @@ func newWeekGrid(wk mirror.Week, id string) weekGrid {
 		g.Days[t.day].Events = append(g.Days[t.day].Events, t.ev)
 	}
 	for h := range g.HourCount {
-		g.Hours = append(g.Hours, hourMark{Label: fmt.Sprintf("%02d:00", g.FirstHour+h), At: h})
+		g.Hours = append(g.Hours, hourMark{Label: fmt.Sprintf("%02d:00", g.FirstHour+h), At: h,
+			Extra: h < g.ShownSkip || h >= g.ShownSkip+g.ShownHours})
 	}
 	return g
 }
@@ -150,8 +180,8 @@ type timedEvent struct {
 
 // packLanes sorts all-day events by their first day and puts each in the
 // first lane free on it.
-func packLanes(evs []weekEvent) {
-	slices.SortStableFunc(evs, func(a, b weekEvent) int { return a.Col - b.Col })
+func packLanes(evs []*weekEvent) {
+	slices.SortStableFunc(evs, func(a, b *weekEvent) int { return a.Col - b.Col })
 	var laneEnds []int // first free column of each lane
 	for i, ev := range evs {
 		_, lane, ok := lo.FindIndexOf(laneEnds, func(end int) bool { return end <= ev.Col })
@@ -166,8 +196,8 @@ func packLanes(evs []weekEvent) {
 // side. A cluster is a run of a day's events that overlap one another;
 // each takes the first free slot in it and the cluster's slot count, so no
 // event covers another.
-func packSlots(evs []timedEvent) {
-	slices.SortStableFunc(evs, func(a, b timedEvent) int { return cmp.Or(a.day-b.day, a.from-b.from) })
+func packSlots(evs []*timedEvent) {
+	slices.SortStableFunc(evs, func(a, b *timedEvent) int { return cmp.Or(a.day-b.day, a.from-b.from) })
 	const minLen = 20 // minutes the min-height of a block covers
 	var (
 		cluster  []int // indexes in evs

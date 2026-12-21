@@ -122,14 +122,14 @@ func TestServer_Filters(t *testing.T) {
 		assert.Contains(t, b, `href="/mappings/`+m.ID+`/filters">Today</a>`)
 
 		// week grid
-		assert.Contains(t, b, `<div class="week-grid" style="--hours: 10">`)
+		assert.Contains(t, b, `<div class="week-grid" style="--hours: 10; --shown-hours: 10; --shown-skip: 0">`)
 		assert.Contains(t, b, `<label class="ev is-shown ev-short" style="--top: 1; --len: 0.25">`+
 			"\n"+`<input type="checkbox" name="event" value="standup@test|2026-12-14T08:00:00Z" class="visually-hidden recurring">`)
 		assert.Contains(t, b, `<label class="ev is-manual ev-short" style="--top: 1; --len: 0.25">`+
 			"\n"+`<input type="checkbox" name="event" value="standup@test|2026-12-15T08:00:00Z" class="visually-hidden recurring hidden-by-you">`)
 		assert.Contains(t, b, `value="lunch@test|" class="visually-hidden">`)
 		assert.Contains(t, b, `<span class="ev-time">12:30-13:30</span>`)
-		assert.Contains(t, b, `<label class="ev is-shown" style="grid-column: 4 / span 2; grid-row: 1">`)
+		assert.Contains(t, b, `<label class="ev is-shown" style="grid-column: 4 / span 2; grid-row: 1; --shown-lane: 1">`)
 		assert.Contains(t, b, `<button type="button" class="ev is-rule" title="Hidden by rule Noise" hx-sync="this:drop" `+
 			`hx-get="/mappings/`+m.ID+`/details?event=noise%40test%7C&amp;week=2026-12-14"`)
 		assert.NotContains(t, b, `value="noise@test|`, "rule-hidden events have no checkbox")
@@ -495,7 +495,7 @@ func TestNewWeekGrid(t *testing.T) {
 	assert.Equal(t, 20, g.Days[6].Num)
 
 	require.Len(t, g.Days[0].Events, 1)
-	assert.Equal(t, weekEvent{Value: "before|", Time: "23:00-09:00", Status: mirror.StatusShown, Top: "0", Len: "9", Slots: 1,
+	assert.Equal(t, weekEvent{Value: "before|", Time: "23:00-09:00", Status: mirror.StatusShown, Top: "0", Len: "9", Slots: 1, ShownSlots: 1,
 		DetailsURL: "/mappings/m1/details?event=before%7C&week=2026-12-14"},
 		g.Days[0].Events[0], "an event from the week before starts at the top")
 	require.Len(t, g.Days[1].Events, 1)
@@ -539,6 +539,52 @@ func TestNewWeekGrid(t *testing.T) {
 	assert.True(t, detailed.Recurring)
 	assert.Equal(t, "/mappings/m1/details?event=a%26b%7Cc%7C2026-12-18&week=2026-12-14", detailed.DetailsURL,
 		"the event is encoded into the query")
+}
+
+func TestNewWeekGrid_ShownLayout(t *testing.T) {
+	day := func(d int) time.Time { return time.Date(2026, 12, d, 0, 0, 0, 0, time.UTC) }
+	at := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, time.UTC) }
+	g := newWeekGrid(mirror.Week{From: day(14), Occurrences: []mirror.Occurrence{
+		{UID: "early", Start: at(14, 5, 0), End: at(14, 6, 0), Status: mirror.StatusManual},
+		{UID: "late", Start: at(14, 20, 0), End: at(14, 21, 0), Status: mirror.StatusRule},
+		{UID: "seven", Start: at(14, 7, 0), End: at(14, 7, 30), Status: mirror.StatusShown},
+		{UID: "manual", Start: at(15, 9, 0), End: at(15, 12, 0), Status: mirror.StatusManual},
+		{UID: "rule", Start: at(15, 9, 0), End: at(15, 12, 0), Status: mirror.StatusRule},
+		{UID: "x", Start: at(15, 9, 30), End: at(15, 10, 0), Status: mirror.StatusShown},
+		{UID: "y", Start: at(15, 9, 30), End: at(15, 10, 30), Status: mirror.StatusShown},
+		{UID: "z", Start: at(15, 11, 0), End: at(15, 11, 30), Status: mirror.StatusShown},
+		{UID: "hidden day", Start: day(14), End: day(16), AllDay: true, Status: mirror.StatusManual},
+		{UID: "shown day", Start: day(15), End: day(16), AllDay: true, Status: mirror.StatusShown},
+	}}, "m1")
+
+	assert.Equal(t, 5, g.FirstHour)
+	assert.Equal(t, 16, g.HourCount)
+	assert.Equal(t, 2, g.ShownSkip, "the shown layout starts at 7")
+	assert.Equal(t, 11, g.ShownHours, "and ends at 18")
+	extra := lo.FilterMap(g.Hours, func(h hourMark, _ int) (string, bool) { return h.Label, h.Extra })
+	assert.Equal(t, []string{"05:00", "06:00", "18:00", "19:00", "20:00"}, extra)
+
+	type slots struct{ Slot, Slots, ShownSlot, ShownSlots int }
+	got := map[string]slots{}
+	for _, ev := range g.Days[1].Events {
+		got[strings.TrimSuffix(ev.Value, "|")] = slots{ev.Slot, ev.Slots, ev.ShownSlot, ev.ShownSlots}
+	}
+	assert.Equal(t, map[string]slots{
+		"manual": {0, 4, 0, 0}, "rule": {1, 4, 0, 0},
+		"x": {2, 4, 0, 2}, "y": {3, 4, 1, 2}, "z": {2, 4, 0, 1},
+	}, got)
+
+	require.Len(t, g.AllDay, 2)
+	assert.Equal(t, 0, g.AllDay[0].ShownLane)
+	assert.Equal(t, 2, g.AllDay[1].Lane)
+	assert.Equal(t, 1, g.AllDay[1].ShownLane)
+
+	var buf bytes.Buffer
+	require.NoError(t, pages.ExecuteTemplate(&buf, "filters", filtersPage{Grid: g}))
+	assert.Contains(t, buf.String(), `--hours: 16; --shown-hours: 11; --shown-skip: 2"`)
+	assert.Contains(t, buf.String(), `--slot: 3; --slots: 4; --shown-slot: 1; --shown-slots: 2"`)
+	assert.Contains(t, buf.String(), `grid-row: 2; --shown-lane: 1"`)
+	assert.Contains(t, buf.String(), `<span class="extra" style="--at: 0">05:00</span>`)
 }
 
 func TestFiltersTemplate(t *testing.T) {

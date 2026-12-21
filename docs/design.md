@@ -442,6 +442,9 @@ hide them. M counts all instances.
   from.
 - Timed events that overlap in a day share its width side by side, so
   each can be selected.
+- Hidden events take no space when "Show hidden events" is off. The page
+  carries a second layout of the shown events only (slots, all-day lanes
+  and hours), and CSS switches to it.
 - `Week` and `Preview` fill in the event details on a copy of the cached
   feed before they expand it and match rules, as sync does. The week view
   shows the title after the details and marks each occurrence with a

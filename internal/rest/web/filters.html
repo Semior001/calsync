@@ -65,7 +65,7 @@
 {{- else}}
 <form class="week" hx-post="/mappings/{{.ID}}/hides?week={{.Week}}" hx-target="#week" hx-swap="outerHTML" hx-on:change="this.dataset.one = this.querySelectorAll('input[name=event]:checked').length === 1" hx-on:reset="delete this.dataset.one">
 <div class="week-scroll">
-<div class="week-grid" style="--hours: {{.Grid.HourCount}}">
+<div class="week-grid" style="--hours: {{.Grid.HourCount}}; --shown-hours: {{.Grid.ShownHours}}; --shown-skip: {{.Grid.ShownSkip}}">
 <div class="wk wk-head">
 <span></span>
 {{- range .Grid.Days}}
@@ -81,7 +81,7 @@
 <div class="wk timed">
 <div class="hours">
 {{- range .Grid.Hours}}
-<span style="--at: {{.At}}">{{.Label}}</span>
+<span{{if .Extra}} class="extra"{{end}} style="--at: {{.At}}">{{.Label}}</span>
 {{- end}}
 </div>
 {{- range .Grid.Days}}
@@ -123,7 +123,7 @@
 {{- template "details-marker" .}}<span class="visually-hidden">, hidden by a rule, edit details</span>
 </button>
 {{- else -}}
-<label class="ev is-{{.Status}}{{if .Short}} ev-short{{end}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
+<label class="ev is-{{.Status}}{{if .Short}} ev-short{{end}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}{{if gt .ShownSlots 1}}; --shown-slot: {{.ShownSlot}}; --shown-slots: {{.ShownSlots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}{{if .ShownLane}}; --shown-lane: {{.ShownLane}}{{end}}"{{end}}>
 <input type="checkbox" name="event" value="{{.Value}}" class="visually-hidden{{if .Recurring}} recurring{{end}}{{if eq .Status "manual"}} hidden-by-you{{end}}">
 <span class="ev-title">{{.Title}}</span>
 {{- if .Time}}<span class="ev-time">{{.Time}}</span>{{end}}
