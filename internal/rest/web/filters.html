@@ -118,12 +118,12 @@
 
 {{define "week-event" -}}
 {{- if eq .Status "rule" -}}
-<button type="button" class="ev is-rule" title="Hidden by rule {{.Rule}}" hx-sync="this:drop" hx-get="{{.DetailsURL}}" hx-target="body" hx-swap="beforeend"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
+<button type="button" class="ev is-rule{{if .Short}} ev-short{{end}}" title="Hidden by rule {{.Rule}}" hx-sync="this:drop" hx-get="{{.DetailsURL}}" hx-target="body" hx-swap="beforeend"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
 <span class="ev-title">{{.Title}}</span><span class="ev-time">{{.Rule}}</span>
 {{- template "details-marker" .}}<span class="visually-hidden">, hidden by a rule, edit details</span>
 </button>
 {{- else -}}
-<label class="ev is-{{.Status}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
+<label class="ev is-{{.Status}}{{if .Short}} ev-short{{end}}"{{if .Time}} style="--top: {{.Top}}; --len: {{.Len}}{{if gt .Slots 1}}; --slot: {{.Slot}}; --slots: {{.Slots}}{{end}}"{{else}} style="grid-column: {{.Col}} / span {{.Span}}; grid-row: {{.Lane}}"{{end}}>
 <input type="checkbox" name="event" value="{{.Value}}" class="visually-hidden{{if .Recurring}} recurring{{end}}{{if eq .Status "manual"}} hidden-by-you{{end}}">
 <span class="ev-title">{{.Title}}</span>
 {{- if .Time}}<span class="ev-time">{{.Time}}</span>{{end}}

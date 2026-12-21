@@ -55,6 +55,7 @@ type weekEvent struct {
 	// among the overlapping events of its day, of Slots
 	Top, Len    string
 	Slot, Slots int
+	Short       bool // title and time on one line, see shortLen
 	// all-day: grid column (the labels are column 1, so Monday is 2),
 	// days covered and lane
 	Col, Span, Lane int
@@ -129,6 +130,10 @@ func newWeekGrid(wk mirror.Week, id string) weekGrid {
 	hours := func(mins int) string { return strconv.FormatFloat(float64(mins)/60, 'f', -1, 64) }
 	for _, t := range timedEvents {
 		t.ev.Top, t.ev.Len = hours(t.from-first), hours(t.to-t.from)
+		// two 14px lines with padding and border need 32px, 40 minutes
+		// at the 48px --hour of style.css
+		const shortLen = 40
+		t.ev.Short = t.to-t.from < shortLen
 		g.Days[t.day].Events = append(g.Days[t.day].Events, t.ev)
 	}
 	for h := range g.HourCount {

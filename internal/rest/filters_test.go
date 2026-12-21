@@ -123,9 +123,9 @@ func TestServer_Filters(t *testing.T) {
 
 		// week grid
 		assert.Contains(t, b, `<div class="week-grid" style="--hours: 10">`)
-		assert.Contains(t, b, `<label class="ev is-shown" style="--top: 1; --len: 0.25">`+
+		assert.Contains(t, b, `<label class="ev is-shown ev-short" style="--top: 1; --len: 0.25">`+
 			"\n"+`<input type="checkbox" name="event" value="standup@test|2026-12-14T08:00:00Z" class="visually-hidden recurring">`)
-		assert.Contains(t, b, `<label class="ev is-manual" style="--top: 1; --len: 0.25">`+
+		assert.Contains(t, b, `<label class="ev is-manual ev-short" style="--top: 1; --len: 0.25">`+
 			"\n"+`<input type="checkbox" name="event" value="standup@test|2026-12-15T08:00:00Z" class="visually-hidden recurring hidden-by-you">`)
 		assert.Contains(t, b, `value="lunch@test|" class="visually-hidden">`)
 		assert.Contains(t, b, `<span class="ev-time">12:30-13:30</span>`)
@@ -323,7 +323,7 @@ func TestServer_Hides(t *testing.T) {
 
 		assert.Empty(t, hides(t, e, m))
 		assert.True(t, e.srv.Syncer.Pending(m.ID))
-		assert.Contains(t, b, `<label class="ev is-shown" style="--top: 1; --len: 0.25">`+
+		assert.Contains(t, b, `<label class="ev is-shown ev-short" style="--top: 1; --len: 0.25">`+
 			"\n"+`<input type="checkbox" name="event" value="standup@test|`+day2+`" class="visually-hidden recurring">`)
 		assert.NotContains(t, b, `class="ev is-manual"`)
 	})
@@ -501,6 +501,8 @@ func TestNewWeekGrid(t *testing.T) {
 	require.Len(t, g.Days[1].Events, 1)
 	assert.Equal(t, "6.5", g.Days[1].Events[0].Top)
 	assert.Equal(t, "0.5", g.Days[1].Events[0].Len)
+	assert.True(t, g.Days[1].Events[0].Short, "a 30 minute event has no room for two lines")
+	assert.False(t, g.Days[2].Events[0].Short)
 	require.Len(t, g.Days[2].Events, 1)
 	assert.Equal(t, "22", g.Days[2].Events[0].Top)
 	assert.Equal(t, "2", g.Days[2].Events[0].Len, "cut at midnight")

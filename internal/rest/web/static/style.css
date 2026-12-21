@@ -396,6 +396,10 @@ input[name=event]:checked { counter-increment: selected; }
 .all-day .ev { margin: 0 3px; line-height: 22px; white-space: nowrap; }
 .ev-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .ev-time { white-space: nowrap; }
+/* a short event has no room for a second line; the time gives way first */
+.ev.ev-short { flex-direction: row; align-items: baseline; gap: 4px; }
+.ev-short .ev-title { flex: 0 1 auto; min-width: 0; }
+.ev-short .ev-time { flex: 0 100 auto; min-width: 0; overflow: hidden; }
 .ev.is-shown, .swatch.is-shown { background: var(--event-tint); border-color: var(--event-line); }
 .ev.is-manual, .swatch.is-manual { background: var(--you-tint); border-color: var(--you-line); border-style: dashed; }
 .ev.is-rule, .swatch.is-rule { background: var(--rule-tint); border-color: var(--rule-line); border-style: dashed; }
